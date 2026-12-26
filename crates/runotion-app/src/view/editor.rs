@@ -207,7 +207,7 @@ pub fn page_workspace_view(
         .w_full()
         .max_w(max_w)
         .px(h_pad)
-        .pb(if m.is_mobile() { 24.0 } else { 80.0 })
+        .pb(if m.is_mobile() { 96.0 } else { 80.0 })
         .child(header_col)
         .child(blocks_col)
         .child(tail_append);
@@ -1658,7 +1658,7 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
         .w_full()
         .px(16.0)
         .pt(6.0)
-        .pb(28.0)
+        .pb(96.0)
         .gap(18.0);
 
     // 顶部轻搜索入口（点按直入全屏搜索）

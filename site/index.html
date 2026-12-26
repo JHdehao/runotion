@@ -1,0 +1,1519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Runotion — Local-First, AI-Native Workspace in Pure Rust</title>
+  <meta name="description" content="A fast, zero-Electron personal knowledge workspace written in pure Rust. Local SQLite WAL + FTS5, structured databases, native AI agent, built-in MCP server, and Desktop + iOS." />
+  <link rel="icon" type="image/png" href="assets/AppIcon-1024.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Slabo+27px&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f4f4f6;
+      --card: #ffffff;
+      --card-2: #f9f9fb;
+      --pill: #f1f1f4;
+      --pill-hover: #e6e6ec;
+      --line: #e3e3e8;
+      --line-2: #ececf0;
+      --fg: #1c1c21;
+      --fg-2: #4b4b53;
+      --muted: #76767f;
+      --faint: #a1a1aa;
+      --accent: #222328;
+      --accent-hover: #353740;
+      --accent-fg: #ffffff;
+      --green: #2f9e5b;
+      --r: 10px;
+      --r-lg: 14px;
+      --serif: 'Slabo 27px', Georgia, 'Noto Serif SC', 'Songti SC', serif;
+      --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'PingFang SC', 'Segoe UI', sans-serif;
+      --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+      --ease: cubic-bezier(0.23, 1, 0.32, 1);
+    }
+
+    body.dark {
+      --bg: #1a1a1e;
+      --card: #232327;
+      --card-2: #1f1f23;
+      --pill: #2d2d33;
+      --pill-hover: #36363d;
+      --line: #333339;
+      --line-2: #2c2c32;
+      --fg: #ededf1;
+      --fg-2: #b9b9c1;
+      --muted: #8b8b94;
+      --faint: #56565f;
+      --accent: #c6c8ce;
+      --accent-hover: #d8dade;
+      --accent-fg: #17181b;
+      --green: #5ec486;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      transition: background 0.2s var(--ease), color 0.2s var(--ease);
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+    img { display: block; max-width: 100%; }
+
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* ── Sticky Navbar ───────────────────────────────────────────────────── */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      height: 60px;
+      background: var(--bg);
+      border-bottom: 1px solid transparent;
+      transition: border-color 0.2s var(--ease), background 0.2s var(--ease);
+    }
+    .nav.scrolled { border-bottom-color: var(--line); }
+    .nav-inner {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+    }
+    .nav-left { display: flex; align-items: center; gap: 28px; min-width: 0; }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      outline: 1px solid var(--line);
+      outline-offset: -1px;
+    }
+    .nav-links { display: flex; align-items: center; gap: 22px; }
+    .nav-links a {
+      font-size: 14px;
+      color: var(--fg-2);
+      transition: color 0.15s var(--ease);
+    }
+    .nav-links a:hover { color: var(--fg); }
+    .nav-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    /* ── Buttons & Controls ──────────────────────────────────────────────── */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      height: 38px;
+      padding: 0 16px;
+      border-radius: var(--r);
+      font-size: 14px;
+      font-weight: 500;
+      transition: background 0.16s var(--ease), border-color 0.16s var(--ease), transform 0.12s var(--ease), color 0.16s var(--ease);
+      white-space: nowrap;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-sm { height: 32px; padding: 0 12px; font-size: 13px; border-radius: 8px; }
+    .btn-lg { height: 42px; padding: 0 20px; font-size: 14.5px; }
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-fg);
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-outline {
+      background: transparent;
+      border: 1px solid var(--line);
+      color: var(--fg);
+    }
+    .btn-outline:hover { background: var(--pill); border-color: var(--line); }
+    .btn-ghost {
+      color: var(--fg-2);
+      padding: 0 10px;
+    }
+    .btn-ghost:hover { background: var(--pill); color: var(--fg); }
+    .icon-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--fg-2);
+      transition: background 0.15s var(--ease), color 0.15s var(--ease), transform 0.12s var(--ease);
+    }
+    .icon-btn:hover { background: var(--pill); color: var(--fg); }
+    .icon-btn:active { transform: scale(0.95); }
+
+    /* ── Hero ────────────────────────────────────────────────────────────── */
+    .hero {
+      padding: 68px 0 36px;
+      text-align: center;
+    }
+    .announce {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      height: 32px;
+      padding: 3px 13px 3px 4px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      font-size: 13px;
+      color: var(--fg-2);
+      margin-bottom: 28px;
+      transition: border-color 0.16s var(--ease), background 0.16s var(--ease);
+    }
+    .announce:hover { background: var(--pill); color: var(--fg); }
+    .announce-tag {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: var(--accent-fg);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .hero-icon {
+      width: 72px;
+      height: 72px;
+      margin: 0 auto 24px;
+      border-radius: 17px;
+      outline: 1px solid var(--line);
+      outline-offset: -1px;
+    }
+    h1 {
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(40px, 6.2vw, 68px);
+      line-height: 1.07;
+      letter-spacing: -0.015em;
+      max-width: 820px;
+      margin: 0 auto 20px;
+    }
+    h1 em, h2 em {
+      font-style: normal;
+      color: var(--muted);
+    }
+    .hero-sub {
+      font-size: 17px;
+      line-height: 1.62;
+      color: var(--fg-2);
+      max-width: 630px;
+      margin: 0 auto 30px;
+    }
+    .hero-cta {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .hero-note {
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 44px;
+    }
+
+    /* ── Interactive Hero Stage (Dark / Light / Launch Film) ─────────────── */
+    .stage-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      margin-bottom: 16px;
+    }
+    .stage-tab {
+      height: 30px;
+      padding: 0 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--muted);
+      transition: background 0.16s var(--ease), color 0.16s var(--ease);
+    }
+    .stage-tab:hover { color: var(--fg); }
+    .stage-tab.active {
+      background: var(--pill);
+      color: var(--fg);
+    }
+    .frame {
+      position: relative;
+      border-radius: 12px;
+      overflow: hidden;
+      background: var(--card);
+      outline: 1px solid var(--line);
+      outline-offset: -1px;
+    }
+    .frame img {
+      width: 100%;
+      height: auto;
+      cursor: zoom-in;
+    }
+    .frame video {
+      width: 100%;
+      display: block;
+      aspect-ratio: 16 / 9;
+      background: #121214;
+    }
+    .stage-pane { display: none; }
+    .stage-pane.active { display: block; }
+
+    /* ── Sections & Split Editorial Headers ──────────────────────────────── */
+    section { padding-top: 112px; scroll-margin-top: 72px; }
+    .head {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px 64px;
+      align-items: end;
+      margin-bottom: 40px;
+    }
+    .label {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    h2 {
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: clamp(32px, 4.3vw, 46px);
+      line-height: 1.1;
+      letter-spacing: -0.01em;
+    }
+    .lead {
+      font-size: 16px;
+      line-height: 1.65;
+      color: var(--fg-2);
+    }
+    .lead a {
+      text-decoration: underline;
+      text-decoration-color: var(--faint);
+      text-underline-offset: 3px;
+      transition: text-decoration-color 0.15s;
+    }
+    .lead a:hover { text-decoration-color: currentColor; }
+
+    /* ── Settings-Style Grouped Containers ───────────────────────────────── */
+    .group {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      overflow: hidden;
+    }
+    .dual-shots {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .shot-card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      overflow: hidden;
+    }
+    .shot-card img {
+      width: 100%;
+      cursor: zoom-in;
+      border-bottom: 1px solid var(--line-2);
+    }
+    .shot-cap {
+      padding: 14px 18px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .shot-cap strong { font-size: 14px; font-weight: 600; color: var(--fg); }
+    .shot-cap span { font-size: 13px; color: var(--muted); }
+
+    .points {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+    }
+    .point {
+      padding: 24px 26px;
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+      border-right: 1px solid var(--line-2);
+      border-bottom: 1px solid var(--line-2);
+    }
+    .point:nth-child(2n) { border-right: none; }
+    .point:nth-last-child(-n+2) { border-bottom: none; }
+    .glyph {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--pill);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: var(--fg);
+    }
+    .point h3, .card h3 {
+      font-size: 15px;
+      font-weight: 600;
+      margin-bottom: 4px;
+      letter-spacing: -0.01em;
+    }
+    .point p, .card p {
+      font-size: 14px;
+      line-height: 1.58;
+      color: var(--muted);
+    }
+
+    /* ── Mobile Showcase (Floating Glass Dock iOS Mockups) ───────────────── */
+    .mobile-stage {
+      display: grid;
+      grid-template-columns: 1.12fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .phones-pane {
+      background: var(--card-2);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      padding: 36px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 24px;
+    }
+    .phone-wrap {
+      width: 220px;
+      max-width: 46%;
+      text-align: center;
+    }
+    .phone-bezel {
+      position: relative;
+      padding: 8px;
+      border-radius: 34px;
+      background: #141417;
+      border: 1.5px solid #3c3c44;
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.28);
+      overflow: hidden;
+    }
+    .phone-island {
+      position: absolute;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 60px;
+      height: 14px;
+      border-radius: 999px;
+      background: #0d0d10;
+      z-index: 2;
+    }
+    .phone-screen {
+      border-radius: 26px;
+      overflow: hidden;
+      background: #ffffff;
+      padding-top: 22px;
+    }
+    .phone-screen img {
+      width: 100%;
+      cursor: zoom-in;
+    }
+    .phone-cap {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .phone-cap strong { color: var(--fg); font-weight: 500; }
+
+    .sync-pane {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      padding: 32px 30px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 20px;
+    }
+    .sync-pane code, .card code {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      background: var(--pill);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: var(--fg-2);
+    }
+    .sync-pane h3 {
+      font-family: var(--serif);
+      font-weight: 400;
+      font-size: 28px;
+      line-height: 1.15;
+      margin: 8px 0 12px;
+    }
+    .sync-list {
+      list-style: none;
+      border-top: 1px solid var(--line-2);
+    }
+    .sync-list li {
+      padding: 13px 0;
+      border-bottom: 1px solid var(--line-2);
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .sync-list li:last-child { border-bottom: none; padding-bottom: 0; }
+    .sync-list strong { color: var(--fg); font-weight: 600; }
+
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+    }
+    .step {
+      padding: 20px 24px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      border-right: 1px solid var(--line-2);
+    }
+    .step:last-child { border-right: none; }
+    .step-num {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: var(--pill);
+      color: var(--fg);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .step strong { display: block; font-size: 14px; font-weight: 600; }
+    .step span { font-size: 13px; color: var(--muted); }
+
+    /* ── Bento Feature Grid (3×2) ────────────────────────────────────────── */
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: var(--r-lg);
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--pill);
+      font-size: 12px;
+      color: var(--fg-2);
+      font-family: var(--mono);
+    }
+    .code-snippet {
+      position: relative;
+      margin-top: 4px;
+      padding: 11px 12px;
+      border-radius: 8px;
+      background: var(--card-2);
+      border: 1px solid var(--line-2);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--fg-2);
+      overflow-x: auto;
+    }
+    .copy-mini {
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: var(--pill);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      color: var(--fg-2);
+      transition: background 0.15s, color 0.15s;
+    }
+    .copy-mini:hover { background: var(--pill-hover); color: var(--fg); }
+
+    /* ── FAQ Accordion ───────────────────────────────────────────────────── */
+    .faq-wrap { max-width: 820px; }
+    .faq-item { border-bottom: 1px solid var(--line-2); }
+    .faq-item:last-child { border-bottom: none; }
+    .faq-item summary {
+      list-style: none;
+      padding: 20px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      font-size: 15px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s var(--ease);
+    }
+    .faq-item summary::-webkit-details-marker { display: none; }
+    .faq-item summary:hover { background: var(--card-2); }
+    .faq-item summary::after {
+      content: '+';
+      font-family: var(--mono);
+      font-size: 18px;
+      color: var(--muted);
+      transition: transform 0.2s var(--ease);
+    }
+    .faq-item[open] summary::after { content: '−'; }
+    .faq-body {
+      padding: 0 24px 20px;
+      font-size: 14.5px;
+      line-height: 1.65;
+      color: var(--muted);
+    }
+    .faq-body code {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      background: var(--pill);
+      padding: 1px 6px;
+      border-radius: 5px;
+      color: var(--fg-2);
+    }
+
+    /* ── Download Section ────────────────────────────────────────────────── */
+    .dl-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+    .ver-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 999px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--fg-2);
+    }
+    .ver-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+    }
+    .dl-row {
+      min-height: 72px;
+      padding: 16px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      border-bottom: 1px solid var(--line-2);
+    }
+    .dl-row:last-child { border-bottom: none; }
+    .dl-os { display: flex; align-items: center; gap: 14px; }
+    .dl-os strong { display: block; font-size: 15px; font-weight: 600; }
+    .dl-os span { font-size: 13px; color: var(--muted); }
+    .dl-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .dl-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--card-2);
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.15s var(--ease), transform 0.12s var(--ease);
+    }
+    .dl-btn:hover { background: var(--pill); }
+    .dl-btn:active { transform: scale(0.97); }
+    .dl-ext {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    /* ── Footer ──────────────────────────────────────────────────────────── */
+    footer {
+      margin-top: 112px;
+      border-top: 1px solid var(--line);
+      padding: 28px 0 40px;
+    }
+    .foot-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+    .foot-links { display: flex; align-items: center; gap: 20px; color: var(--fg-2); }
+    .foot-links a:hover { color: var(--fg); }
+
+    /* ── Lightbox ────────────────────────────────────────────────────────── */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      background: color-mix(in srgb, var(--bg) 92%, transparent);
+      backdrop-filter: blur(8px);
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: min(1280px, 94vw);
+      max-height: 90vh;
+      border-radius: 12px;
+      outline: 1px solid var(--line);
+      animation: zoomIn 0.2s var(--ease);
+    }
+    @keyframes zoomIn {
+      from { opacity: 0; transform: scale(0.96); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    /* ── Reveal Animation ────────────────────────────────────────────────── */
+    .reveal {
+      opacity: 0;
+      transform: translateY(10px);
+      transition: opacity 0.35s var(--ease), transform 0.35s var(--ease);
+    }
+    .reveal.in { opacity: 1; transform: translateY(0); }
+
+    @media (prefers-reduced-motion: reduce) {
+      .reveal { opacity: 1; transform: none; transition: none; }
+      * { transition-duration: 0.01ms !important; }
+    }
+
+    @media (max-width: 920px) {
+      .nav-links { display: none; }
+      .head, .dual-shots, .mobile-stage, .points, .steps, .cards {
+        grid-template-columns: 1fr;
+      }
+      .point { border-right: none; }
+      .point:nth-last-child(-n+2) { border-bottom: 1px solid var(--line-2); }
+      .point:last-child { border-bottom: none; }
+      .step { border-right: none; border-bottom: 1px solid var(--line-2); }
+      .step:last-child { border-bottom: none; }
+      .dl-row { flex-direction: column; align-items: flex-start; }
+      .dl-head { flex-direction: column; align-items: flex-start; }
+      .phones-pane { padding: 24px 16px; gap: 14px; }
+    }
+  </style>
+</head>
+<body class="dark">
+  <!-- Sticky Navbar -->
+  <header class="nav" id="navbar">
+    <div class="wrap nav-inner">
+      <div class="nav-left">
+        <a class="brand" href="#">
+          <img src="assets/AppIcon-1024.png" alt="Runotion" />
+          <span>Runotion</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#workspace" data-i18n="nav_workspace">Workspace</a>
+          <a href="#database" data-i18n="nav_database">Database &amp; Code</a>
+          <a href="#mobile" data-i18n="nav_mobile">Mobile</a>
+          <a href="#features" data-i18n="nav_features">AI &amp; MCP</a>
+          <a href="#faq" data-i18n="nav_faq">FAQ</a>
+          <a href="https://github.com/JHdehao/runotion" target="_blank" rel="noopener">GitHub</a>
+        </nav>
+      </div>
+      <div class="nav-right">
+        <button class="btn btn-sm btn-ghost" id="langToggle" aria-label="Switch language">中文</button>
+        <button class="icon-btn" id="themeToggle" aria-label="Toggle theme" title="Toggle theme">
+          <svg id="themeIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+        </button>
+        <a class="btn btn-sm btn-primary" href="#download" data-i18n="nav_download">Download</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero" id="workspace">
+      <div class="wrap">
+        <a class="announce" href="https://github.com/JHdehao/runotion/releases/tag/v0.1.0" target="_blank" rel="noopener">
+          <span class="announce-tag">v0.1.0</span>
+          <span data-i18n="announce">Open source under MIT · Built-in MCP &amp; iOS Floating Dock →</span>
+        </a>
+
+        <img class="hero-icon" src="assets/AppIcon-1024.png" alt="Runotion app icon" />
+
+        <h1 data-i18n-html="hero_h1">Your notes, local-first. <em>AI-native, pure Rust.</em></h1>
+
+        <p class="hero-sub" data-i18n="hero_sub">
+          A fast, zero-Electron personal workspace powered by GPU rendering and local SQLite WAL + FTS5. Structured databases, streaming local AI with atomic ⌘Z undo, built-in MCP, and native iOS — all from one Rust codebase.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn btn-lg btn-primary" id="heroDownloadBtn" href="#download" data-i18n="cta_download">Download v0.1.0</a>
+          <a class="btn btn-lg btn-outline" href="https://github.com/JHdehao/runotion" target="_blank" rel="noopener" data-i18n="cta_github">View on GitHub</a>
+          <button class="btn btn-lg btn-outline" id="watchFilmBtn" data-i18n="cta_film">▶ Watch 20s Launch Film</button>
+        </div>
+        <p class="hero-note" data-i18n="hero_note">
+          Linux · Windows · macOS · iOS · MIT License · Zero cloud lock-in
+        </p>
+
+        <div class="stage-tabs" role="tablist" aria-label="Workspace preview">
+          <button class="stage-tab active" data-stage="dark" data-i18n="tab_dark">Dark + Embedded AI</button>
+          <button class="stage-tab" data-stage="light" data-i18n="tab_light">Paper Light</button>
+          <button class="stage-tab" data-stage="film" data-i18n="tab_film">▶ Launch Film (1080p60)</button>
+        </div>
+
+        <div class="frame" id="heroFrame">
+          <div class="stage-pane active" data-pane="dark">
+            <img data-shot="desktop-dark-ai.png" src="screenshots/en/desktop-dark-ai.png" alt="Runotion dark workspace with embedded AI sidebar" />
+          </div>
+          <div class="stage-pane" data-pane="light">
+            <img data-shot="desktop-light.png" src="screenshots/en/desktop-light.png" alt="Runotion paper light workspace" />
+          </div>
+          <div class="stage-pane" data-pane="film">
+            <video id="launchVideo" controls preload="none" poster="screenshots/en/desktop-dark-ai.png">
+              <source src="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4" type="video/mp4" />
+            </video>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 1: Database & Codebase -->
+    <section id="database" class="reveal">
+      <div class="wrap">
+        <div class="head">
+          <div>
+            <div class="label" data-i18n="db_eyebrow">Structured knowledge</div>
+            <h2 data-i18n-html="db_h2">Databases &amp; code, <em>built right in.</em></h2>
+          </div>
+          <p class="lead" data-i18n="db_lead">
+            Organize roadmaps, reading lists, and architecture specs side by side. Switch between Table, Board, Calendar, List, and Gallery views with Side Peek editing, live formulas, and AI column autofill.
+          </p>
+        </div>
+
+        <div class="dual-shots">
+          <div class="shot-card">
+            <img data-shot="desktop-db-table.png" src="screenshots/en/desktop-db-table.png" alt="Runotion database table and Side Peek editor" />
+            <div class="shot-cap">
+              <strong data-i18n="cap_db_title">Database Table + Side Peek Editor</strong>
+              <span data-i18n="cap_db_sub">17 properties · Formulas · AI Fill</span>
+            </div>
+          </div>
+          <div class="shot-card">
+            <img data-shot="desktop-code.png" src="screenshots/en/desktop-code.png" alt="Runotion codebase and architecture documentation view" />
+            <div class="shot-cap">
+              <strong data-i18n="cap_code_title">Codebase &amp; Architecture Docs</strong>
+              <span data-i18n="cap_code_sub">Fenced code blocks · FTS5 · Callouts</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="points">
+            <div class="point">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+              </div>
+              <div>
+                <h3 data-i18n="pt_db1_t">Five views, one SQLite table</h3>
+                <p data-i18n="pt_db1_d">Table, Kanban Board, Calendar, List, and Gallery all query the same local database with instant filter and sort.</p>
+              </div>
+            </div>
+            <div class="point">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M14 3v18"/></svg>
+              </div>
+              <div>
+                <h3 data-i18n="pt_db2_t">Side &amp; Center Peek editing</h3>
+                <p data-i18n="pt_db2_d">Inspect and edit row properties, computed formulas, and nested block content without losing your table context.</p>
+              </div>
+            </div>
+            <div class="point">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+              </div>
+              <div>
+                <h3 data-i18n="pt_db3_t">Markdown &amp; multi-tab flow</h3>
+                <p data-i18n="pt_db3_d">Slash commands, inline Markdown shortcuts, crisp flat tabs, and automatic cleanup of accidental blank draft tabs.</p>
+              </div>
+            </div>
+            <div class="point">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+              </div>
+              <div>
+                <h3 data-i18n="pt_db4_t">Single-step ⌘Z AI undo</h3>
+                <p data-i18n="pt_db4_d">Every agentic page rewrite or AI autofill runs inside an atomic transaction — revert the entire edit in one keystroke.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Native iOS & Sync -->
+    <section id="mobile" class="reveal">
+      <div class="wrap">
+        <div class="head">
+          <div>
+            <div class="label" data-i18n="mob_eyebrow">Native mobile</div>
+            <h2 data-i18n-html="mob_h2">One Rust codebase. <em>Desktop &amp; iOS.</em></h2>
+          </div>
+          <p class="lead" data-i18n="mob_lead">
+            No WebView wrapper. Runotion compiles the same GPU UI shell for iOS with a modern floating glass navigation dock, detached compose button, and incremental LAN / Tailscale sync.
+          </p>
+        </div>
+
+        <div class="mobile-stage">
+          <div class="phones-pane">
+            <div class="phone-wrap">
+              <div class="phone-bezel">
+                <div class="phone-island"></div>
+                <div class="phone-screen">
+                  <img data-shot="mobile-home.png" src="screenshots/en/mobile-home.png" alt="Runotion iOS workspace home with floating capsule dock" />
+                </div>
+              </div>
+              <div class="phone-cap"><strong data-i18n="ph1_t">Workspace Home</strong> · <span data-i18n="ph1_s">Floating glass dock</span></div>
+            </div>
+            <div class="phone-wrap">
+              <div class="phone-bezel">
+                <div class="phone-island"></div>
+                <div class="phone-screen">
+                  <img data-shot="mobile-page.png" src="screenshots/en/mobile-page.png" alt="Runotion iOS page editor" />
+                </div>
+              </div>
+              <div class="phone-cap"><strong data-i18n="ph2_t">Page Reader</strong> · <span data-i18n="ph2_s">Zero WebView</span></div>
+            </div>
+          </div>
+
+          <div class="sync-pane">
+            <div>
+              <div class="label" data-i18n="sync_eyebrow">Self-hosted sync</div>
+              <h3 data-i18n="sync_h3">Your devices, your network.</h3>
+              <p class="lead" style="font-size:14.5px;" data-i18n-html="sync_p">
+                Run the lightweight <code>runotion-syncd</code> Rust daemon on your Mac, Linux box, or home server. Changes merge automatically with Hybrid Logical Clocks over LAN or Tailscale.
+              </p>
+            </div>
+            <ul class="sync-list">
+              <li data-i18n-html="sync_l1"><strong>Offline-first SQLite.</strong> Read, search, and edit on a plane; deltas reconcile the second you reconnect.</li>
+              <li data-i18n-html="sync_l2"><strong>24×24 vector SVG chrome.</strong> Retina-sharp monochrome icons shared across desktop and iOS.</li>
+              <li data-i18n-html="sync_l3"><strong>Local LAN model bridge.</strong> Point your iPhone straight at Ollama, vLLM, or llama.cpp running on your desktop.</li>
+            </ul>
+            <div class="code-snippet">
+              <button class="copy-mini" data-copy="RUNOTION_SYNC_BIND=0.0.0.0:8788 RUNOTION_SYNC_TOKEN=secret cargo run --release -p runotion-sync --bin runotion-syncd" data-i18n="copy">Copy</button>
+              <pre>RUNOTION_SYNC_BIND=0.0.0.0:8788 \
+  cargo run --release --bin runotion-syncd</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="steps">
+            <div class="step">
+              <span class="step-num">1</span>
+              <div>
+                <strong data-i18n="st1_t">Start runotion-syncd</strong>
+                <span data-i18n="st1_d">Single Rust binary, zero external DB</span>
+              </div>
+            </div>
+            <div class="step">
+              <span class="step-num">2</span>
+              <div>
+                <strong data-i18n="st2_t">Enter endpoint &amp; token</strong>
+                <span data-i18n="st2_d">LAN IP or Tailscale MagicDNS</span>
+              </div>
+            </div>
+            <div class="step">
+              <span class="step-num">3</span>
+              <div>
+                <strong data-i18n="st3_t">Incremental HLC sync</strong>
+                <span data-i18n="st3_d">Automatic conflict convergence</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: AI & MCP Bento Features -->
+    <section id="features" class="reveal">
+      <div class="wrap">
+        <div class="head">
+          <div>
+            <div class="label" data-i18n="feat_eyebrow">Architecture &amp; AI</div>
+            <h2 data-i18n-html="feat_h2">Your models. <em>Your tools.</em></h2>
+          </div>
+          <p class="lead" data-i18n="feat_lead">
+            Connect any local or cloud LLM without middleman subscriptions, and expose your local knowledge base directly to coding agents over MCP.
+          </p>
+        </div>
+
+        <div class="cards">
+          <div class="card">
+            <div class="glyph">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.6 6.4L21 12l-6.4 2.6L12 21l-2.6-6.4L3 12l6.4-2.6L12 3z"/></svg>
+            </div>
+            <h3 data-i18n="f1_t">BYOK &amp; Local LLMs</h3>
+            <p data-i18n="f1_d">Native SSE streaming for OpenAI-compatible endpoints and Anthropic Claude, with reasoning effort control and inline citations.</p>
+            <div class="chips">
+              <span class="chip">Ollama</span>
+              <span class="chip">vLLM</span>
+              <span class="chip">llama.cpp</span>
+              <span class="chip">OpenAI</span>
+              <span class="chip">Claude</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="glyph">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12h16M12 4v16"/><circle cx="12" cy="12" r="9"/></svg>
+            </div>
+            <h3 data-i18n="f2_t">Built-in MCP Server (:8789)</h3>
+            <p data-i18n="f2_d">Let Claude Code, Cursor, or your own agents search, read, and append blocks to your live workspace over JSON-RPC 2.0.</p>
+            <div class="code-snippet">
+              <button class="copy-mini" data-copy='{"mcpServers":{"runotion":{"url":"http://127.0.0.1:8789/mcp"}}}' data-i18n="copy">Copy</button>
+              <pre>{
+  "mcpServers": {
+    "runotion": { "url": "http://127.0.0.1:8789/mcp" }
+  }
+}</pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="glyph">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5"/><path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/></svg>
+            </div>
+            <h3 data-i18n="f3_t">SQLite WAL + FTS5</h3>
+            <p data-i18n="f3_d">Sub-millisecond full-text search across every page and block. Back up your entire second brain by copying one file.</p>
+          </div>
+
+          <div class="card">
+            <div class="glyph">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+            </div>
+            <h3 data-i18n="f4_t">Pure Rust, Zero Electron</h3>
+            <p data-i18n="f4_d">Built on the GPU-accelerated Rune UI engine with <code>#![forbid(unsafe_code)]</code>, rustls TLS, and zero browser runtime overhead.</p>
+          </div>
+
+          <div class="card">
+            <div class="glyph">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+            </div>
+            <h3 data-i18n="f5_t">Calm Monochrome Design</h3>
+            <p data-i18n="f5_d">Paper Light and Deep Charcoal themes, flat tabs, resizable panes, hover-reveal controls, and English + Simplified Chinese UI.</p>
+          </div>
+
+          <div class="card">
+            <div class="glyph">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <h3 data-i18n="f6_t">MIT Licensed &amp; Auditable</h3>
+            <p data-i18n="f6_d">100% open source with permissive dependencies, Markdown/CSV import, and full JSON export so your data is never trapped.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: FAQ -->
+    <section id="faq" class="reveal">
+      <div class="wrap">
+        <div class="head" style="margin-bottom:28px;">
+          <div>
+            <div class="label" data-i18n="faq_eyebrow">Questions</div>
+            <h2 data-i18n-html="faq_h2">Frequently asked, <em>plainly answered.</em></h2>
+          </div>
+          <p class="lead" data-i18n="faq_lead">
+            Everything about local storage, model privacy, MCP integration, and self-hosted sync.
+          </p>
+        </div>
+
+        <div class="faq-wrap group">
+          <details class="faq-item" open>
+            <summary data-i18n="q1">Where is my data stored? Does Runotion require an account?</summary>
+            <div class="faq-body" data-i18n-html="a1">
+              No account, no telemetry, and no mandatory cloud. Everything lives locally in a single SQLite WAL file (<code>~/.local/share/runotion/workspace.db</code> on Linux) with full FTS5 search and one-click JSON/Markdown backup.
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="q2">How do I connect Ollama, vLLM, OpenAI, or Claude?</summary>
+            <div class="faq-body" data-i18n-html="a2">
+              Open <strong>Settings → AI Engine</strong> (or click the gear icon in the AI drawer), enter your Base URL (e.g. <code>http://127.0.0.1:11434/v1</code> for Ollama) and API key if required, then pick your model and reasoning effort directly from the chat bar.
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="q3">How do Claude Code or Cursor read and write my Runotion pages?</summary>
+            <div class="faq-body" data-i18n-html="a3">
+              Whenever the desktop app is running, it exposes a local Streamable HTTP MCP server at <code>http://127.0.0.1:8789/mcp</code>. Add that URL to your client's <code>mcp.json</code> to call <code>search_pages</code>, <code>get_page</code>, <code>create_page</code>, and <code>append_block</code> with instant live UI refresh.
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="q4">Is Runotion affiliated with Notion Labs, Inc.?</summary>
+            <div class="faq-body" data-i18n="a4">
+              No. Runotion is an independent, community-built MIT open-source project written from scratch in Rust and is not affiliated with, endorsed by, or sponsored by Notion Labs, Inc.
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Download -->
+    <section id="download" class="reveal">
+      <div class="wrap">
+        <div class="dl-head">
+          <div>
+            <div class="label" data-i18n="dl_eyebrow">Get Runotion</div>
+            <h2 data-i18n-html="dl_h2">Download <em>or build from source.</em></h2>
+          </div>
+          <a class="ver-pill" href="https://github.com/JHdehao/runotion/releases/tag/v0.1.0" target="_blank" rel="noopener">
+            <span class="ver-dot"></span>
+            <span>Version v0.1.0</span>
+          </a>
+        </div>
+
+        <div class="group">
+          <div class="dl-row">
+            <div class="dl-os">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+              </div>
+              <div>
+                <strong>Linux</strong>
+                <span data-i18n="dl_linux_sub">x86_64 · Wayland &amp; X11 · Vulkan / OpenGL</span>
+              </div>
+            </div>
+            <div class="dl-actions">
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-x86_64-unknown-linux-gnu.tar.gz">
+                <span>Linux x86_64</span>
+                <span class="dl-ext">.tar.gz</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-os">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8"/><rect x="13" y="3" width="8" height="8"/><rect x="3" y="13" width="8" height="8"/><rect x="13" y="13" width="8" height="8"/></svg>
+              </div>
+              <div>
+                <strong>Windows</strong>
+                <span data-i18n="dl_win_sub">x86_64 · Native DirectX / Vulkan binary</span>
+              </div>
+            </div>
+            <div class="dl-actions">
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-x86_64-pc-windows-msvc.zip">
+                <span>Windows x64</span>
+                <span class="dl-ext">.zip</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-os">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </div>
+              <div>
+                <strong data-i18n="dl_src_t">macOS / Build from Source</strong>
+                <span data-i18n="dl_src_sub">Rust 1.85+ (Edition 2024) · Single cargo command</span>
+              </div>
+            </div>
+            <div class="dl-actions">
+              <button class="dl-btn" data-copy="git clone https://github.com/JHdehao/runotion.git && cd runotion && cargo run --release -p runotion-app --bin runotion-app">
+                <span data-i18n="dl_copy_cmd">Copy cargo command</span>
+                <span class="dl-ext">cargo</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-os">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="11" y1="18" x2="13" y2="18"/></svg>
+              </div>
+              <div>
+                <strong>iOS</strong>
+                <span data-i18n="dl_ios_sub">Native Rune Metal build · Floating Glass Dock · Sideload IPA script included</span>
+              </div>
+            </div>
+            <div class="dl-actions">
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/blob/main/scripts/build-ipa.sh" target="_blank" rel="noopener">
+                <span>build-ipa.sh</span>
+                <span class="dl-ext">GitHub</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-inner">
+      <div class="brand">
+        <img src="assets/AppIcon-1024.png" alt="Runotion" />
+        <span>Runotion</span>
+      </div>
+      <div class="foot-links">
+        <a href="https://github.com/JHdehao/runotion" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/JHdehao/runotion/releases" target="_blank" rel="noopener" data-i18n="foot_releases">Releases</a>
+        <a href="https://github.com/JHdehao/runotion/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+      </div>
+      <span data-i18n="foot_note">Independent open-source project · Not affiliated with Notion Labs, Inc.</span>
+    </div>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Image preview">
+    <img id="lightboxImg" src="" alt="" />
+  </div>
+
+  <script>
+    const I18N = {
+      en: {
+        nav_workspace: 'Workspace',
+        nav_database: 'Database & Code',
+        nav_mobile: 'Mobile',
+        nav_features: 'AI & MCP',
+        nav_faq: 'FAQ',
+        nav_download: 'Download',
+        announce: 'Open source under MIT · Built-in MCP & iOS Floating Dock →',
+        hero_h1: 'Your notes, local-first. <em>AI-native, pure Rust.</em>',
+        hero_sub: 'A fast, zero-Electron personal workspace powered by GPU rendering and local SQLite WAL + FTS5. Structured databases, streaming local AI with atomic ⌘Z undo, built-in MCP, and native iOS — all from one Rust codebase.',
+        cta_download: 'Download v0.1.0',
+        cta_github: 'View on GitHub',
+        cta_film: '▶ Watch 20s Launch Film',
+        hero_note: 'Linux · Windows · macOS · iOS · MIT License · Zero cloud lock-in',
+        tab_dark: 'Dark + Embedded AI',
+        tab_light: 'Paper Light',
+        tab_film: '▶ Launch Film (1080p60)',
+        db_eyebrow: 'Structured knowledge',
+        db_h2: 'Databases &amp; code, <em>built right in.</em>',
+        db_lead: 'Organize roadmaps, reading lists, and architecture specs side by side. Switch between Table, Board, Calendar, List, and Gallery views with Side Peek editing, live formulas, and AI column autofill.',
+        cap_db_title: 'Database Table + Side Peek Editor',
+        cap_db_sub: '17 properties · Formulas · AI Fill',
+        cap_code_title: 'Codebase & Architecture Docs',
+        cap_code_sub: 'Fenced code blocks · FTS5 · Callouts',
+        pt_db1_t: 'Five views, one SQLite table',
+        pt_db1_d: 'Table, Kanban Board, Calendar, List, and Gallery all query the same local database with instant filter and sort.',
+        pt_db2_t: 'Side & Center Peek editing',
+        pt_db2_d: 'Inspect and edit row properties, computed formulas, and nested block content without losing your table context.',
+        pt_db3_t: 'Markdown & multi-tab flow',
+        pt_db3_d: 'Slash commands, inline Markdown shortcuts, crisp flat tabs, and automatic cleanup of accidental blank draft tabs.',
+        pt_db4_t: 'Single-step ⌘Z AI undo',
+        pt_db4_d: 'Every agentic page rewrite or AI autofill runs inside an atomic transaction — revert the entire edit in one keystroke.',
+        mob_eyebrow: 'Native mobile',
+        mob_h2: 'One Rust codebase. <em>Desktop &amp; iOS.</em>',
+        mob_lead: 'No WebView wrapper. Runotion compiles the same GPU UI shell for iOS with a modern floating glass navigation dock, detached compose button, and incremental LAN / Tailscale sync.',
+        ph1_t: 'Workspace Home',
+        ph1_s: 'Floating glass dock',
+        ph2_t: 'Page Reader',
+        ph2_s: 'Zero WebView',
+        sync_eyebrow: 'Self-hosted sync',
+        sync_h3: 'Your devices, your network.',
+        sync_p: 'Run the lightweight <code>runotion-syncd</code> Rust daemon on your Mac, Linux box, or home server. Changes merge automatically with Hybrid Logical Clocks over LAN or Tailscale.',
+        sync_l1: '<strong>Offline-first SQLite.</strong> Read, search, and edit on a plane; deltas reconcile the second you reconnect.',
+        sync_l2: '<strong>24×24 vector SVG chrome.</strong> Retina-sharp monochrome icons shared across desktop and iOS.',
+        sync_l3: '<strong>Local LAN model bridge.</strong> Point your iPhone straight at Ollama, vLLM, or llama.cpp running on your desktop.',
+        st1_t: 'Start runotion-syncd',
+        st1_d: 'Single Rust binary, zero external DB',
+        st2_t: 'Enter endpoint & token',
+        st2_d: 'LAN IP or Tailscale MagicDNS',
+        st3_t: 'Incremental HLC sync',
+        st3_d: 'Automatic conflict convergence',
+        feat_eyebrow: 'Architecture & AI',
+        feat_h2: 'Your models. <em>Your tools.</em>',
+        feat_lead: 'Connect any local or cloud LLM without middleman subscriptions, and expose your local knowledge base directly to coding agents over MCP.',
+        f1_t: 'BYOK & Local LLMs',
+        f1_d: 'Native SSE streaming for OpenAI-compatible endpoints and Anthropic Claude, with reasoning effort control and inline citations.',
+        f2_t: 'Built-in MCP Server (:8789)',
+        f2_d: 'Let Claude Code, Cursor, or your own agents search, read, and append blocks to your live workspace over JSON-RPC 2.0.',
+        f3_t: 'SQLite WAL + FTS5',
+        f3_d: 'Sub-millisecond full-text search across every page and block. Back up your entire second brain by copying one file.',
+        f4_t: 'Pure Rust, Zero Electron',
+        f4_d: 'Built on the GPU-accelerated Rune UI engine with #![forbid(unsafe_code)], rustls TLS, and zero browser runtime overhead.',
+        f5_t: 'Calm Monochrome Design',
+        f5_d: 'Paper Light and Deep Charcoal themes, flat tabs, resizable panes, hover-reveal controls, and English + Simplified Chinese UI.',
+        f6_t: 'MIT Licensed & Auditable',
+        f6_d: '100% open source with permissive dependencies, Markdown/CSV import, and full JSON export so your data is never trapped.',
+        copy: 'Copy',
+        copied: 'Copied',
+        faq_eyebrow: 'Questions',
+        faq_h2: 'Frequently asked, <em>plainly answered.</em>',
+        faq_lead: 'Everything about local storage, model privacy, MCP integration, and self-hosted sync.',
+        q1: 'Where is my data stored? Does Runotion require an account?',
+        a1: 'No account, no telemetry, and no mandatory cloud. Everything lives locally in a single SQLite WAL file (<code>~/.local/share/runotion/workspace.db</code> on Linux) with full FTS5 search and one-click JSON/Markdown backup.',
+        q2: 'How do I connect Ollama, vLLM, OpenAI, or Claude?',
+        a2: 'Open <strong>Settings → AI Engine</strong> (or click the gear icon in the AI drawer), enter your Base URL (e.g. <code>http://127.0.0.1:11434/v1</code> for Ollama) and API key if required, then pick your model and reasoning effort directly from the chat bar.',
+        q3: 'How do Claude Code or Cursor read and write my Runotion pages?',
+        a3: 'Whenever the desktop app is running, it exposes a local Streamable HTTP MCP server at <code>http://127.0.0.1:8789/mcp</code>. Add that URL to your client\'s <code>mcp.json</code> to call <code>search_pages</code>, <code>get_page</code>, <code>create_page</code>, and <code>append_block</code> with instant live UI refresh.',
+        q4: 'Is Runotion affiliated with Notion Labs, Inc.?',
+        a4: 'No. Runotion is an independent, community-built MIT open-source project written from scratch in Rust and is not affiliated with, endorsed by, or sponsored by Notion Labs, Inc.',
+        dl_eyebrow: 'Get Runotion',
+        dl_h2: 'Download <em>or build from source.</em>',
+        dl_linux_sub: 'x86_64 · Wayland & X11 · Vulkan / OpenGL',
+        dl_win_sub: 'x86_64 · Native DirectX / Vulkan binary',
+        dl_src_t: 'macOS / Build from Source',
+        dl_src_sub: 'Rust 1.85+ (Edition 2024) · Single cargo command',
+        dl_copy_cmd: 'Copy cargo command',
+        dl_ios_sub: 'Native Rune Metal build · Floating Glass Dock · Sideload IPA script included',
+        foot_releases: 'Releases',
+        foot_note: 'Independent open-source project · Not affiliated with Notion Labs, Inc.'
+      },
+      zh: {
+        nav_workspace: '工作区',
+        nav_database: '数据库与代码',
+        nav_mobile: '移动端',
+        nav_features: 'AI 与 MCP',
+        nav_faq: '常见问题',
+        nav_download: '下载',
+        announce: 'MIT 开源发布 · 内置 MCP 与 iOS 悬浮导航岛 →',
+        hero_h1: '你的笔记，本地优先。<em>AI 原生，纯 Rust 打造。</em>',
+        hero_sub: '零 Electron、零云端锁定的个人知识工作台。基于 GPU 渲染与本地 SQLite WAL + FTS5，内置多视图数据库、支持单步 ⌘Z 撤销的本地大模型 Agent、MCP 接口与原生 iOS 端。',
+        cta_download: '下载 v0.1.0',
+        cta_github: '前往 GitHub',
+        cta_film: '▶ 观看 20 秒宣传片',
+        hero_note: 'Linux · Windows · macOS · iOS · MIT 开源协议 · 数据完全归你所有',
+        tab_dark: '深炭暗色 + 嵌入式 AI',
+        tab_light: '纸白浅色',
+        tab_film: '▶ 产品宣传片 (1080p60)',
+        db_eyebrow: '结构化知识',
+        db_h2: '数据库与代码库，<em>原生一体。</em>',
+        db_lead: '在同一工作空间里管理项目路线、阅读清单与技术架构文档。支持表格、看板、日历、列表、画廊 5 种视图切换，配合侧边属性编辑、实时公式计算与 AI 一键填充。',
+        cap_db_title: '数据库表格 + 侧边属性编辑',
+        cap_db_sub: '17 种属性 · 公式 · AI 填充',
+        cap_code_title: '代码库与架构文档',
+        cap_code_sub: '代码块渲染 · FTS5 · Callout',
+        pt_db1_t: '一套数据，五种视图',
+        pt_db1_d: '表格、看板、日历、列表与画廊共用同一本地 SQLite 数据源，毫秒级筛选与排序。',
+        pt_db2_t: '侧边与居中抽屉编辑',
+        pt_db2_d: '无需离开当前表格上下文，即可直接编辑行属性、公式结果与页面块正文。',
+        pt_db3_t: 'Markdown 与直角多标签',
+        pt_db3_d: '斜杠命令、行首 Markdown 瞬转、极简多标签页，并自动回收误点的空白草稿页。',
+        pt_db4_t: 'AI 改写单步 ⌘Z 原子撤销',
+        pt_db4_d: '每次 Agent 自主改写或 AI 填充都在独立事务内执行，一键完整回滚无残留。',
+        mob_eyebrow: '原生移动端',
+        mob_h2: '同一份 Rust 代码。<em>桌面与 iOS 原生运行。</em>',
+        mob_lead: '不套壳 WebView。Runotion 直接编译为 iOS 原生 Metal 渲染界面，采用全新悬浮磨砂胶囊导航岛与独立新建圆钮，支持局域网 / Tailscale 无感同步。',
+        ph1_t: '工作区主页',
+        ph1_s: '悬浮玻璃导航岛',
+        ph2_t: '页面阅读态',
+        ph2_s: '零 WebView 原生渲染',
+        sync_eyebrow: '自托管增量同步',
+        sync_h3: '你的设备，你的网络。',
+        sync_p: '在 Mac、Linux 主机或家庭服务器上运行轻量 <code>runotion-syncd</code> 守护进程，借助 HLC 逻辑时钟在局域网或 Tailscale 下自动合并多端变更。',
+        sync_l1: '<strong>离线优先 SQLite。</strong> 断网照常阅读、检索与写作，恢复网络瞬间增量对齐。',
+        sync_l2: '<strong>24×24 矢量 SVG 图标。</strong> 桌面端与 iOS 共用统一高分单色线性图标体系。',
+        sync_l3: '<strong>局域网直连本地大模型。</strong> 手机端可直接调用电脑上运行的 Ollama / vLLM / llama.cpp。',
+        st1_t: '启动 runotion-syncd',
+        st1_d: '单文件 Rust 服务，零外部数据库',
+        st2_t: '填入同步地址与 Token',
+        st2_d: '局域网 IP 或 Tailscale 域名',
+        st3_t: 'HLC 增量自动同步',
+        st3_d: '多端冲突自动收敛',
+        feat_eyebrow: '架构与 AI 能力',
+        feat_h2: '你的模型，<em>你的工具链。</em>',
+        feat_lead: '直连任意本地或云端大模型，无需二次订阅溢价；并内置标准 MCP 端口供外部 AI 编程代理读写你的笔记。',
+        f1_t: '本地模型与 BYOK 自由接入',
+        f1_d: '原生 SSE 流式输出，兼容所有 OpenAI 协议接口与 Anthropic Claude，支持思考强度调节与来源引用。',
+        f2_t: '内置本地 MCP 服务 (:8789)',
+        f2_d: 'Claude Code、Cursor 等外部 Agent 可通过 JSON-RPC 2.0 实时搜索、读取、创建并追加页面内容。',
+        f3_t: 'SQLite WAL + FTS5 全文检索',
+        f3_d: '全库亚毫秒级全文搜索，复制单个本地数据库文件即可完成全部知识库备份。',
+        f4_t: '纯 Rust，告别 Electron 臃肿',
+        f4_d: '基于 GPU 加速的 Rune UI 引擎，全仓禁用 unsafe，零浏览器内核常驻内存。',
+        f5_t: '克制冷静的单色美学',
+        f5_d: '纸白与深炭双主题、极简平贴标签页、悬停显隐控件，完整支持中英双语界面。',
+        f6_t: 'MIT 开源且完全可控',
+        f6_d: '全依赖 permissive 开源许可，支持 Markdown/CSV 导入与完整 JSON 导出，永不绑架数据。',
+        copy: '复制',
+        copied: '已复制',
+        faq_eyebrow: '常见问题',
+        faq_h2: '你可能关心的事，<em>直白回答。</em>',
+        faq_lead: '关于本地数据存储、模型隐私、MCP 接入与多端同步的完整说明。',
+        q1: '我的数据存在哪里？需要注册账号吗？',
+        a1: '无需账号、无遥测、无强制云端。所有页面、块、数据库与 AI 对话都保存在本地单个 SQLite WAL 文件中（Linux 默认 <code>~/.local/share/runotion/workspace.db</code>），随时一键备份或导出。',
+        q2: '如何接入 Ollama、vLLM、OpenAI 或 Claude？',
+        a2: '打开「<strong>设置 → AI 引擎</strong>」（或点击 AI 侧栏齿轮图标），填写你的 Base URL（例如 Ollama 的 <code>http://127.0.0.1:11434/v1</code>）与密钥，之后可直接在对话框切换模型与思考强度。',
+        q3: '如何让 Claude Code 或 Cursor 读写 Runotion？',
+        a3: 'Runotion 桌面端启动后默认开放 <code>http://127.0.0.1:8789/mcp</code>。将其加入客户端 <code>mcp.json</code> 后即可调用 <code>search_pages</code>、<code>get_page</code>、<code>create_page</code> 与 <code>append_block</code>，写入会实时刷新桌面界面。',
+        q4: 'Runotion 与 Notion 官方有关系吗？',
+        a4: '没有。Runotion 是完全独立、从零以 Rust 编写的 MIT 开源社区项目，与 Notion Labs, Inc. 无任何隶属、背书或赞助关系。',
+        dl_eyebrow: '获取 Runotion',
+        dl_h2: '直接下载，<em>或从源码编译。</em>',
+        dl_linux_sub: 'x86_64 · Wayland / X11 · Vulkan / OpenGL',
+        dl_win_sub: 'x86_64 · 原生 DirectX / Vulkan 二进制包',
+        dl_src_t: 'macOS / 从源码编译',
+        dl_src_sub: 'Rust 1.85+ (Edition 2024) · 一行 cargo 命令即运行',
+        dl_copy_cmd: '复制 cargo 命令',
+        dl_ios_sub: '原生 Rune Metal 构建 · 全新悬浮玻璃导航岛 · 附带 IPA 打包脚本',
+        foot_releases: '发布版本',
+        foot_note: '独立 MIT 开源项目 · 与 Notion Labs, Inc. 无关联'
+      }
+    };
+
+    let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+
+    function applyLang(nextLang) {
+      lang = nextLang;
+      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+      const dict = I18N[lang];
+      document.querySelectorAll('[data-i18n]').forEach((el) => {
+        const k = el.getAttribute('data-i18n');
+        if (dict[k]) el.textContent = dict[k];
+      });
+      document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+        const k = el.getAttribute('data-i18n-html');
+        if (dict[k]) el.innerHTML = dict[k];
+      });
+      document.getElementById('langToggle').textContent = lang === 'zh' ? 'EN' : '中文';
+
+      const prefix = lang === 'zh' ? 'screenshots/' : 'screenshots/en/';
+      document.querySelectorAll('img[data-shot]').forEach((img) => {
+        img.src = prefix + img.getAttribute('data-shot');
+      });
+      const vid = document.getElementById('launchVideo');
+      if (vid) vid.poster = prefix + 'desktop-dark-ai.png';
+    }
+
+    // Sticky navbar border on scroll
+    const nav = document.getElementById('navbar');
+    const onScroll = () => nav.classList.toggle('scrolled', window.scrollY > 8);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    onScroll();
+
+    // Language switch
+    document.getElementById('langToggle').addEventListener('click', () => {
+      applyLang(lang === 'en' ? 'zh' : 'en');
+    });
+
+    // Theme toggle with View Transitions fallback
+    function updateThemeIcon() {
+      const dark = document.body.classList.contains('dark');
+      const svg = document.getElementById('themeIcon');
+      svg.innerHTML = dark
+        ? '<circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>'
+        : '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>';
+    }
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      const toggle = () => {
+        document.body.classList.toggle('dark');
+        updateThemeIcon();
+      };
+      if (document.startViewTransition) document.startViewTransition(toggle);
+      else toggle();
+    });
+
+    // Hero preview stage switcher (Dark / Light / Launch Film)
+    const stageTabs = document.querySelectorAll('.stage-tab');
+    const stagePanes = document.querySelectorAll('.stage-pane');
+    const launchVideo = document.getElementById('launchVideo');
+
+    function setStage(name, autoplay) {
+      stageTabs.forEach((b) => b.classList.toggle('active', b.dataset.stage === name));
+      stagePanes.forEach((p) => p.classList.toggle('active', p.dataset.pane === name));
+      if (name === 'film' && autoplay) {
+        launchVideo.play().catch(() => {});
+      } else if (name !== 'film') {
+        launchVideo.pause();
+      }
+    }
+    stageTabs.forEach((b) => b.addEventListener('click', () => setStage(b.dataset.stage, b.dataset.stage === 'film')));
+    document.getElementById('watchFilmBtn').addEventListener('click', () => {
+      setStage('film', true);
+      document.getElementById('heroFrame').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+
+    // Copy buttons
+    document.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(btn.getAttribute('data-copy'));
+          const prev = btn.textContent;
+          btn.textContent = I18N[lang].copied;
+          setTimeout(() => { btn.textContent = prev; }, 1400);
+        } catch {}
+      });
+    });
+
+    // Lightbox for screenshots
+    const lb = document.getElementById('lightbox');
+    const lbImg = document.getElementById('lightboxImg');
+    document.querySelectorAll('img[data-shot]').forEach((img) => {
+      img.addEventListener('click', () => {
+        lbImg.src = img.src;
+        lbImg.alt = img.alt;
+        lb.classList.add('open');
+      });
+    });
+    lb.addEventListener('click', () => lb.classList.remove('open'));
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') lb.classList.remove('open');
+    });
+
+    // Scroll reveal
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((e) => {
+        if (e.isIntersecting) {
+          e.target.classList.add('in');
+          io.unobserve(e.target);
+        }
+      });
+    }, { threshold: 0.08 });
+    document.querySelectorAll('.reveal').forEach((el) => io.observe(el));
+
+    // Default to English on initial load unless ?lang=zh
+    const params = new URLSearchParams(window.location.search);
+    applyLang(params.get('lang') === 'zh' ? 'zh' : 'en');
+  </script>
+</body>
+</html>

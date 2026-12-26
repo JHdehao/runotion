@@ -3,7 +3,7 @@
   <h1>Runotion</h1>
   <p><strong>A local-first, AI-native, Notion-style personal knowledge workspace written in pure Rust.</strong></p>
   <p>
-    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+    <a href="https://jhdehao.github.io/runotion/"><strong>Product Website</strong></a> · <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />

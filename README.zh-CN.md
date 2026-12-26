@@ -3,7 +3,7 @@
   <h1>Runotion</h1>
   <p><strong>纯 Rust 打造的本地优先、AI 原生、Notion 风格个人知识工作台。</strong></p>
   <p>
-    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+    <a href="https://jhdehao.github.io/runotion/?lang=zh"><strong>产品宣传页</strong></a> · <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />

@@ -550,7 +550,7 @@ fn render_workspace_tab(s: &AppState, tab: &WorkspaceTab, t: &NotionTheme) -> El
     tab_el
 }
 
-/// 移动端（iOS / Android）原生外壳：安全区避让 + 软键盘弹起自动隐藏 Tab Bar 贴顶避让 + Notion iOS 标准 4 键底栏
+/// 移动端（iOS / Android）原生外壳：安全区避让 + 软键盘弹起自动隐藏 + 现代 iOS 悬浮玻璃胶囊导航岛 + 独立悬浮新建圆钮
 fn mobile_shell(
     s: &AppState,
     main_content: El,
@@ -559,20 +559,38 @@ fn mobile_shell(
     system_dark: bool,
 ) -> El {
     let kb_open = m.keyboard_inset > 0.0;
-    let tab_bar = row()
-        .key("mobile-tab-bar")
-        .w_full()
-        .h(56.0 + m.safe_bottom)
-        .pb(m.safe_bottom)
-        .px(8.0)
+    let home_active = !s.palette_open && (s.nav_view == NavView::Home || s.nav_view == NavView::Page);
+    let search_active = s.palette_open;
+    let ai_active = !s.palette_open && s.nav_view == NavView::AiHome;
+
+    // 现代 iOS 26 悬浮玻璃主导航胶囊（选中项自动展开药丸底+文字，未选中项仅留精致矢量图标）
+    let dock_bg = if t.dark {
+        t.surface.alpha(0.92)
+    } else {
+        t.surface.alpha(0.96)
+    };
+    let dock_border = if t.dark {
+        t.border_strong
+    } else {
+        t.border
+    };
+
+    let nav_capsule = row()
+        .key("mobile-nav-capsule")
+        .h(52.0)
+        .px(5.0)
+        .py(5.0)
+        .gap(4.0)
         .center_y()
-        .fill(t.sidebar)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .radius(radius::PILL)
+        .fill(dock_bg)
+        .border(1.0, dock_border)
+        .box_shadow(t.popover_shadow())
         .child(mob_tab(
             "mt-home",
             &icons::HOME,
             s.locale.t("主页", "Home"),
-            s.nav_view == NavView::Home || s.nav_view == NavView::Page,
+            home_active,
             t,
             |st| {
                 st.palette_open = false;
@@ -583,7 +601,7 @@ fn mobile_shell(
             "mt-search",
             &icons::SEARCH,
             s.locale.t("搜索", "Search"),
-            s.palette_open,
+            search_active,
             t,
             |st| {
                 st.open_palette();
@@ -593,30 +611,48 @@ fn mobile_shell(
             "mt-ai",
             &icons::SPARKLE,
             "AI",
-            s.nav_view == NavView::AiHome,
+            ai_active,
             t,
             |st| {
                 st.palette_open = false;
                 st.navigate_to_view(NavView::AiHome);
             },
-        ))
-        .child(mob_tab(
-            "mt-new",
-            &icons::SQUARE_PEN,
-            s.locale.t("新建", "New"),
-            false,
-            t,
-            |st| {
-                st.palette_open = false;
-                st.create_new_page(None);
-            },
         ));
+
+    // 右侧独立分离的主操作悬浮圆钮（Compose / New Page）
+    let compose_orb = el()
+        .key("mt-new")
+        .size(52.0, 52.0)
+        .radius(radius::PILL)
+        .center()
+        .fill(t.ai_accent)
+        .hover(t.ai_accent_hover)
+        .box_shadow(t.popover_shadow())
+        .cursor(Cursor::Pointer)
+        .help(s.locale.t("新建页面", "New Page"))
+        .on_press(|st: &mut AppState| {
+            st.palette_open = false;
+            st.create_new_page(None);
+        })
+        .child(ic(&icons::SQUARE_PEN, 20.0, t.ai_on_accent));
+
+    let dock_y = (m.height - m.safe_bottom - 66.0).max(0.0);
+    let tab_bar = row()
+        .key("mobile-tab-bar")
+        .w_full()
+        .h(56.0)
+        .px(16.0)
+        .gap(12.0)
+        .center()
+        .absolute(0.0, dock_y)
+        .child(nav_capsule)
+        .child(compose_orb);
 
     let mut shell = col()
         .w_full()
         .h_full()
         .pt(m.safe_top)
-        .pb(if kb_open { m.keyboard_inset } else { 0.0 })
+        .pb(if kb_open { m.keyboard_inset } else { m.safe_bottom })
         .fill(t.canvas)
         .child(
             col()
@@ -664,16 +700,28 @@ fn mob_tab(
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let color = if active { t.ink } else { t.ink_muted };
-    col()
+    let mut item = row()
         .key(key)
-        .grow(1.0)
-        .h(48.0)
+        .h(42.0)
+        .px(if active { 15.0 } else { 14.0 })
+        .gap(6.0)
         .center()
-        .gap(3.0)
+        .radius(radius::PILL)
+        .fill(if active {
+            t.active
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover(t.hover)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
-        .child(ic(glyph, sz::MOB_TAB, color))
-        .child(text(label).font(ui_ty::MICRO).color(color))
+        .child(ic(glyph, 19.0, color));
+
+    if active {
+        item = item.child(text(label).font(ui_ty::SIDEBAR_ACTIVE).color(color));
+    }
+
+    item
 }
 
 fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
