@@ -440,8 +440,8 @@
     .ctrl-play:hover { background: rgba(255, 255, 255, 0.2); }
     .chapters {
       display: grid;
-      grid-template-columns: repeat(5, 1fr);
-      gap: 8px;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 7px;
       flex: 1;
       min-width: 0;
     }
@@ -1242,7 +1242,7 @@
           <div class="cinema-inner">
             <div class="cinema-topbar">
               <div class="cinema-dots"><i></i><i></i><i></i></div>
-              <span class="cinema-title" id="cinemaCaption">RUNOTION LAUNCH FILM · 1080P60 · BLOODSHOT</span>
+              <span class="cinema-title" id="cinemaCaption">RUNOTION DIRECTOR'S CUT · 36S · 1080P60 · BLOODSHOT</span>
               <div class="cinema-switch" role="tablist">
                 <button class="active" data-stage="video" data-i18n="st_film">Launch Film</button>
                 <button data-stage="dark" data-i18n="st_dark">Dark UI</button>
@@ -1257,7 +1257,7 @@
                   <span id="soundLabel" data-i18n="sound_on">Enable Sound</span>
                 </button>
                 <video id="launchVideo" autoplay muted loop playsinline preload="auto" poster="screenshots/en/desktop-dark-ai.png">
-                  <source src="media/runotion-launch-1080p.mp4" type="video/mp4" />
+                  <source src="media/runotion-launch-1080p.mp4?v=dc36" type="video/mp4" />
                   <source src="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-launch-1080p.mp4" type="video/mp4" />
                 </video>
               </div>
@@ -1274,13 +1274,15 @@
                 <svg id="playPauseIcon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
               </button>
               <div class="chapters" id="chapterBar">
-                <button class="chap active" data-t="0" data-end="4"><span class="chap-label" data-i18n="ch1">Intro · Hook</span><span class="chap-track"><span class="chap-fill"></span></span></button>
-                <button class="chap" data-t="4" data-end="10"><span class="chap-label" data-i18n="ch2">01 Workspace</span><span class="chap-track"><span class="chap-fill"></span></span></button>
-                <button class="chap" data-t="10" data-end="14"><span class="chap-label" data-i18n="ch3">02 AI &amp; MCP</span><span class="chap-track"><span class="chap-fill"></span></span></button>
-                <button class="chap" data-t="14" data-end="17.5"><span class="chap-label" data-i18n="ch4">03 Mobile</span><span class="chap-track"><span class="chap-fill"></span></span></button>
-                <button class="chap" data-t="17.5" data-end="20.5"><span class="chap-label" data-i18n="ch5">Outro · Rust</span><span class="chap-track"><span class="chap-fill"></span></span></button>
+                <button class="chap active" data-t="0" data-end="4.5"><span class="chap-label" data-i18n="ch1">Intro</span><span class="chap-track"><span class="chap-fill"></span></span></button>
+                <button class="chap" data-t="4.5" data-end="11"><span class="chap-label" data-i18n="ch2">01 Workspace</span><span class="chap-track"><span class="chap-fill"></span></span></button>
+                <button class="chap" data-t="11" data-end="14.5"><span class="chap-label" data-i18n="ch3">02 Database</span><span class="chap-track"><span class="chap-fill"></span></span></button>
+                <button class="chap" data-t="14.5" data-end="18"><span class="chap-label" data-i18n="ch4">03 Codebase</span><span class="chap-track"><span class="chap-fill"></span></span></button>
+                <button class="chap" data-t="18" data-end="23"><span class="chap-label" data-i18n="ch5">04 MCP :8789</span><span class="chap-track"><span class="chap-fill"></span></span></button>
+                <button class="chap" data-t="23" data-end="29"><span class="chap-label" data-i18n="ch6">05 4-Phone</span><span class="chap-track"><span class="chap-fill"></span></span></button>
+                <button class="chap" data-t="29" data-end="36"><span class="chap-label" data-i18n="ch7">06 5 Platforms</span><span class="chap-track"><span class="chap-fill"></span></span></button>
               </div>
-              <div class="timecode" id="timecode">00:00 / 00:20</div>
+              <div class="timecode" id="timecode">00:00 / 00:36</div>
             </div>
           </div>
         </div>
@@ -1768,7 +1770,7 @@
         cta_download: 'Download v0.1.1', cta_github: 'Star on GitHub',
         st_film: 'Launch Film', st_dark: 'Dark UI', st_light: 'Light UI',
         sound_on: 'Enable Sound', sound_off: 'Sound On',
-        ch1: 'Intro · Hook', ch2: '01 Workspace', ch3: '02 AI & MCP', ch4: '03 Mobile', ch5: 'Outro · Rust',
+        ch1: 'Intro', ch2: '01 Workspace', ch3: '02 Database', ch4: '03 Codebase', ch5: '04 MCP :8789', ch6: '05 4-Phone', ch7: '06 5 Platforms',
         m1: 'Electron / Chromium overhead', m2: 'Local SQLite FTS5 search', m3: 'Workspace-wide forbid(unsafe_code)', m4: 'macOS · Linux · Win · iOS · Android',
         cmp_kicker: 'Calm Monochrome Craft', cmp_h2: 'Drag to feel <em>instant theme polarity.</em>',
         cmp_lead: 'No purple gradients, no visual noise. Slide across the workspace to compare Paper Light editing against Deep Charcoal with the embedded streaming AI drawer.',
@@ -1829,7 +1831,7 @@
         cta_download: '下载 v0.1.1', cta_github: '前往 GitHub',
         st_film: '产品宣传片', st_dark: '深炭界面', st_light: '纸白界面',
         sound_on: '开启配乐', sound_off: '已开启配乐',
-        ch1: '开篇', ch2: '01 桌面工作区', ch3: '02 AI 与 MCP', ch4: '03 移动端', ch5: '尾声 · Rust',
+        ch1: '开篇', ch2: '01 工作区', ch3: '02 数据库', ch4: '03 代码库', ch5: '04 MCP', ch6: '05 四机暗色', ch7: '06 五端原生',
         m1: 'Electron / 浏览器内核占用', m2: '本地 SQLite FTS5 全文检索', m3: '全仓 forbid(unsafe_code)', m4: 'macOS · Linux · Win · iOS · Android',
         cmp_kicker: '极简冷静双主题', cmp_h2: '拖动滑块，感受 <em>纸白与深炭瞬切。</em>',
         cmp_lead: '零花哨紫光、零视觉噪音。左右拖动直接对比纸白阅读态与深炭嵌入式 AI 侧栏工作流。',
@@ -2076,7 +2078,7 @@
     }
     video.addEventListener('timeupdate', () => {
       const t = video.currentTime || 0;
-      const d = video.duration || 20.5;
+      const d = video.duration || 36.0;
       timeEl.textContent = `${fmtTime(t)} / ${fmtTime(d)}`;
       chaps.forEach((c) => {
         const s = parseFloat(c.dataset.t);
