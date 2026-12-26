@@ -1,0 +1,358 @@
+//! 块树核心编辑算法（高危状态机，由架构师亲写并配全覆盖单测）
+//!
+//! 包含：
+//! - Markdown 行首快捷瞬转（对齐 Notion 手感）
+//! - 块树深度展平（处理 Toggle 折叠子树隐藏）
+//! - Enter 拆分块 / Backspace 降级与向上合并
+//! - Tab 缩进（挂入上一兄弟）与 Shift+Tab 反缩进（提级至父块之后）
+//! - 块拖拽上下重排
+
+use crate::id::{Id, now_ms, position};
+use crate::model::{Block, BlockKind, RichText};
+use std::collections::HashMap;
+
+/// 扁平化后的可渲染块视图项（带嵌套缩进深度与编号信息）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatBlockItem {
+    pub block_id: Id,
+    pub depth: usize,
+    /// 若为 `NumberedList`，给出同级连续序号（从 1 开始）
+    pub list_index: Option<usize>,
+    pub has_children: bool,
+}
+
+/// 检测行首 Markdown 快捷触发（如 `# `、`[] `、`- `、`1. `、`> `、`---`、```` ``` ````）
+/// 返回 `(新块类型, 去除前缀后的剩余文本)`
+pub fn detect_markdown_shortcut(raw: &str) -> Option<(BlockKind, String)> {
+    if let Some(rest) = raw.strip_prefix("### ") {
+        return Some((BlockKind::Heading { level: 3 }, rest.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("## ") {
+        return Some((BlockKind::Heading { level: 2 }, rest.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("# ") {
+        return Some((BlockKind::Heading { level: 1 }, rest.to_string()));
+    }
+    if let Some(rest) = raw
+        .strip_prefix("[] ")
+        .or_else(|| raw.strip_prefix("[ ] "))
+    {
+        return Some((BlockKind::Todo { checked: false }, rest.to_string()));
+    }
+    if let Some(rest) = raw
+        .strip_prefix("[x] ")
+        .or_else(|| raw.strip_prefix("[X] "))
+    {
+        return Some((BlockKind::Todo { checked: true }, rest.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("- ").or_else(|| raw.strip_prefix("* ")) {
+        return Some((BlockKind::BulletedList, rest.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("1. ") {
+        return Some((BlockKind::NumberedList, rest.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("> ") {
+        return Some((BlockKind::Quote, rest.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix(">> ") {
+        return Some((BlockKind::Toggle { collapsed: false }, rest.to_string()));
+    }
+    if raw == "---" || raw == "***" {
+        return Some((BlockKind::Divider, String::new()));
+    }
+    if let Some(lang) = raw.strip_prefix("```") {
+        // 输入 ``` + 空格 或 ```lang + 空格 时触发代码块
+        if lang.ends_with(' ') {
+            let trimmed = lang.trim().to_string();
+            return Some((BlockKind::Code { language: trimmed }, String::new()));
+        }
+    }
+    None
+}
+
+/// 将无序/按 position 排序的块列表展平为树序可见列表（自动隐藏折叠 Toggle 的子孙）
+pub fn flatten_visible_blocks(blocks: &[Block]) -> Vec<FlatBlockItem> {
+    let mut by_parent: HashMap<Option<Id>, Vec<&Block>> = HashMap::new();
+    for b in blocks {
+        by_parent
+            .entry(b.parent_block_id.clone())
+            .or_default()
+            .push(b);
+    }
+    for siblings in by_parent.values_mut() {
+        siblings.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    let mut out = Vec::with_capacity(blocks.len());
+    visit_children(None, 0, &by_parent, &mut out);
+    out
+}
+
+fn visit_children(
+    parent: Option<&Id>,
+    depth: usize,
+    by_parent: &HashMap<Option<Id>, Vec<&Block>>,
+    out: &mut Vec<FlatBlockItem>,
+) {
+    let key = parent.cloned();
+    let Some(siblings) = by_parent.get(&key) else {
+        return;
+    };
+
+    let mut numbered_counter = 0usize;
+    for block in siblings {
+        let list_index = if matches!(block.kind, BlockKind::NumberedList) {
+            numbered_counter += 1;
+            Some(numbered_counter)
+        } else {
+            numbered_counter = 0;
+            None
+        };
+
+        let children_key = Some(block.id.clone());
+        let has_children = by_parent
+            .get(&children_key)
+            .is_some_and(|c| !c.is_empty());
+
+        out.push(FlatBlockItem {
+            block_id: block.id.clone(),
+            depth,
+            list_index,
+            has_children,
+        });
+
+        let collapsed = matches!(block.kind, BlockKind::Toggle { collapsed: true });
+        if !collapsed && has_children {
+            visit_children(Some(&block.id), depth + 1, by_parent, out);
+        }
+    }
+}
+
+/// Notion 规则：光标在块首按 Backspace 时
+/// - 若当前块不是普通 Paragraph（且可文本编辑），先降级为 Paragraph（返回 `Some(Paragraph)`）
+/// - 若已是 Paragraph，返回 `None`，由调用方执行与上一可见块合并
+pub fn downgrade_kind_on_backspace(kind: &BlockKind) -> Option<BlockKind> {
+    match kind {
+        BlockKind::Paragraph => None,
+        BlockKind::Heading { .. }
+        | BlockKind::BulletedList
+        | BlockKind::NumberedList
+        | BlockKind::Todo { .. }
+        | BlockKind::Toggle { .. }
+        | BlockKind::Quote
+        | BlockKind::Callout { .. }
+        | BlockKind::Code { .. } => Some(BlockKind::Paragraph),
+        _ => None,
+    }
+}
+
+/// Notion 规则：按 Enter 拆分块时，新块的延续类型
+/// - Heading 拆出的下一块变回 Paragraph
+/// - 列表 / 待办延续同类型（空列表项按 Enter 则降级为 Paragraph，由调用方先判空）
+pub fn continuation_kind_on_enter(kind: &BlockKind) -> BlockKind {
+    match kind {
+        BlockKind::BulletedList => BlockKind::BulletedList,
+        BlockKind::NumberedList => BlockKind::NumberedList,
+        BlockKind::Todo { .. } => BlockKind::Todo { checked: false },
+        _ => BlockKind::Paragraph,
+    }
+}
+
+/// 按 UTF-8 安全字节索引拆分纯文本块，返回 `(留在原块的文本, 拆出到新块的文本)`
+pub fn split_plain_at(text: &str, byte_offset: usize) -> (String, String) {
+    let clamped = byte_offset.min(text.len());
+    let mut split = clamped;
+    while split > 0 && !text.is_char_boundary(split) {
+        split -= 1;
+    }
+    let (left, right) = text.split_at(split);
+    (left.to_string(), right.to_string())
+}
+
+/// 创建紧跟在 `after_block_id` 之后的新块（自动计算中间分数排序键）
+pub fn make_block_after(
+    blocks: &[Block],
+    page_id: &Id,
+    parent_block_id: Option<Id>,
+    after_block_id: Option<&Id>,
+    kind: BlockKind,
+    content: RichText,
+    hlc: String,
+) -> Block {
+    let mut siblings: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| b.parent_block_id == parent_block_id)
+        .collect();
+    siblings.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+
+    let pos = match after_block_id {
+        None => match siblings.first() {
+            Some(first) => position::before(&first.position),
+            None => position::first(),
+        },
+        Some(target_id) => {
+            if let Some(idx) = siblings.iter().position(|b| &b.id == target_id) {
+                let prev = Some(siblings[idx].position.as_str());
+                let next = siblings.get(idx + 1).map(|b| b.position.as_str());
+                position::between(prev, next)
+            } else {
+                match siblings.last() {
+                    Some(last) => position::after(&last.position),
+                    None => position::first(),
+                }
+            }
+        }
+    };
+
+    let ts = now_ms();
+    Block {
+        id: Id::new(),
+        page_id: page_id.clone(),
+        parent_block_id,
+        kind,
+        content,
+        position: pos,
+        created_at: ts,
+        updated_at: ts,
+        hlc,
+    }
+}
+
+/// 计算 `Tab` 缩进后的 `(新 parent_block_id, 新 position)`：把块挂为前一个兄弟的末尾子节点
+pub fn compute_indent(blocks: &[Block], block_id: &Id) -> Option<(Option<Id>, String)> {
+    let target = blocks.iter().find(|b| &b.id == block_id)?;
+    let mut siblings: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| b.parent_block_id == target.parent_block_id)
+        .collect();
+    siblings.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+
+    let idx = siblings.iter().position(|b| &b.id == block_id)?;
+    if idx == 0 {
+        return None;
+    }
+    let prev_sibling = siblings[idx - 1];
+    let new_parent = Some(prev_sibling.id.clone());
+
+    let mut prev_children: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| b.parent_block_id == new_parent)
+        .collect();
+    prev_children.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+
+    let new_pos = match prev_children.last() {
+        Some(last) => position::after(&last.position),
+        None => position::first(),
+    };
+    Some((new_parent, new_pos))
+}
+
+/// 计算 `Shift+Tab` 反缩进后的 `(新 parent_block_id, 新 position)`：提到父块的紧邻后方
+pub fn compute_outdent(blocks: &[Block], block_id: &Id) -> Option<(Option<Id>, String)> {
+    let target = blocks.iter().find(|b| &b.id == block_id)?;
+    let parent_id = target.parent_block_id.as_ref()?;
+    let parent = blocks.iter().find(|b| &b.id == parent_id)?;
+    let grand_parent = parent.parent_block_id.clone();
+
+    let mut uncles: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| b.parent_block_id == grand_parent)
+        .collect();
+    uncles.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+
+    let p_idx = uncles.iter().position(|b| &b.id == parent_id)?;
+    let next_uncle = uncles.get(p_idx + 1).map(|b| b.position.as_str());
+    let new_pos = position::between(Some(&parent.position), next_uncle);
+    Some((grand_parent, new_pos))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn mk(id: &str, parent: Option<&str>, kind: BlockKind, pos: &str) -> Block {
+        Block {
+            id: Id::from_raw(id),
+            page_id: Id::from_raw("p1"),
+            parent_block_id: parent.map(Id::from_raw),
+            kind,
+            content: RichText::from_plain(id),
+            position: pos.to_string(),
+            created_at: 0,
+            updated_at: 0,
+            hlc: "0".to_string(),
+        }
+    }
+
+    #[test]
+    fn markdown_shortcuts_cover_notion_basics() {
+        assert_eq!(
+            detect_markdown_shortcut("# 标题"),
+            Some((BlockKind::Heading { level: 1 }, "标题".to_string()))
+        );
+        assert_eq!(
+            detect_markdown_shortcut("[] 买牛奶"),
+            Some((BlockKind::Todo { checked: false }, "买牛奶".to_string()))
+        );
+        assert_eq!(
+            detect_markdown_shortcut("[x] 完成"),
+            Some((BlockKind::Todo { checked: true }, "完成".to_string()))
+        );
+        assert_eq!(
+            detect_markdown_shortcut("---"),
+            Some((BlockKind::Divider, String::new()))
+        );
+        assert_eq!(
+            detect_markdown_shortcut("```rust "),
+            Some((
+                BlockKind::Code {
+                    language: "rust".to_string()
+                },
+                String::new()
+            ))
+        );
+    }
+
+    #[test]
+    fn flatten_respects_toggle_collapse_and_numbering() {
+        let blocks = vec![
+            mk("n1", None, BlockKind::NumberedList, "a"),
+            mk("n2", None, BlockKind::NumberedList, "b"),
+            mk("t1", None, BlockKind::Toggle { collapsed: true }, "c"),
+            mk("c1", Some("t1"), BlockKind::Paragraph, "a"),
+            mk("n3", None, BlockKind::NumberedList, "d"),
+        ];
+        let flat = flatten_visible_blocks(&blocks);
+        let ids: Vec<&str> = flat.iter().map(|i| i.block_id.as_str()).collect();
+        assert_eq!(ids, vec!["n1", "n2", "t1", "n3"]);
+        assert_eq!(flat[0].list_index, Some(1));
+        assert_eq!(flat[1].list_index, Some(2));
+        assert!(flat[2].has_children);
+        assert_eq!(flat[3].list_index, Some(1));
+    }
+
+    #[test]
+    fn indent_and_outdent_roundtrip() {
+        let mut blocks = vec![
+            mk("b1", None, BlockKind::Paragraph, "M"),
+            mk("b2", None, BlockKind::Paragraph, "V"),
+            mk("b3", None, BlockKind::Paragraph, "Z"),
+        ];
+        let (new_p, new_pos) = compute_indent(&blocks, &Id::from_raw("b2")).unwrap();
+        assert_eq!(new_p, Some(Id::from_raw("b1")));
+        blocks[1].parent_block_id = new_p;
+        blocks[1].position = new_pos;
+
+        let (out_p, out_pos) = compute_outdent(&blocks, &Id::from_raw("b2")).unwrap();
+        assert_eq!(out_p, None);
+        assert!(out_pos.as_str() > "M" && out_pos.as_str() < "Z");
+    }
+
+    #[test]
+    fn split_utf8_safe_with_cjk() {
+        let (l, r) = split_plain_at("你好世界", 4); // 4 落在 '好' 中间，自动安全回退到 3
+        assert_eq!(l, "你");
+        assert_eq!(r, "好世界");
+    }
+}

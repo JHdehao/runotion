@@ -1,0 +1,14 @@
+/target
+/data
+*.db
+*.db-shm
+*.db-wal
+*.png
+!crates/runotion-app/assets/*.png
+!docs/screenshots/*.png
+*.ipa
+*.apk
+.DS_Store
+.cargo/config.toml
+.cc-worktrees/
+.cc-logs/

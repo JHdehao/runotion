@@ -1,0 +1,137 @@
+<div align="center">
+  <img src="crates/runotion-app/assets/AppIcon-1024.png" width="88" height="88" alt="Runotion icon" />
+  <h1>Runotion</h1>
+  <p><strong>A local-first, AI-native, Notion-style personal knowledge workspace written in pure Rust.</strong></p>
+  <p>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />
+    <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+    <img src="https://img.shields.io/badge/Local--First-SQLite%20WAL%20%2B%20FTS5-green" alt="SQLite WAL + FTS5" />
+    <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-black" alt="MCP Ready" />
+  </p>
+</div>
+
+---
+
+Runotion is a fast, zero-Electron personal workspace built with Rust and the GPU-accelerated [Rune](https://github.com/anomalyco/rune) UI engine. All pages, blocks, databases, and AI conversations live locally in a single SQLite file with full-text search, optional self-hosted incremental sync, a built-in MCP server, and BYOK / local LLM integration.
+
+## Screenshots
+
+### Desktop (Dark + Embedded AI Drawer & Light)
+
+| Dark Workspace + Embedded AI | Light Workspace |
+| :---: | :---: |
+| ![Desktop Dark](docs/screenshots/desktop-dark-ai.png) | ![Desktop Light](docs/screenshots/desktop-light.png) |
+
+### Mobile (iOS Native-Style Workspace)
+
+| Workspace Home | Page Reader |
+| :---: | :---: |
+| <img src="docs/screenshots/mobile-home.png" width="320" alt="Mobile Home" /> | <img src="docs/screenshots/mobile-page.png" width="320" alt="Mobile Page" /> |
+
+## Features
+
+- **Pure Rust & GPU-Rendered**: No Electron, no browser runtime, no OpenSSL dependency (`ureq` + `rustls`), `unsafe_code = "forbid"`, and strict zero-`unwrap` clippy lints across all non-test code.
+- **Notion-Grade Workspace UI**:
+  - Multi-tab workspace bar with history back/forward and resizable panes.
+  - Block editor with `/` slash menu, inline Markdown shortcuts (`#`, `-`, `[]`, `>`, ```` ``` ````), hover block handles, typography styles (Default / Serif / Mono, Small Text, Full Width), and page covers/icons.
+  - Ephemeral blank draft auto-cleanup: accidentally clicking "New Page" without typing won't clutter your tabs or sidebar.
+  - Unified 24×24 vector SVG iconography across desktop and mobile, Paper Light & Deep Charcoal Dark themes, plus English & Simplified Chinese UI.
+- **Structured Databases**: 17 property types and 5 views (Table, Board, Gallery, List, Calendar), Side/Center/Bottom-Sheet Peek, and AI Autofill.
+- **Native Streaming AI Agent (BYOK & Local LLMs)**:
+  - Works with any OpenAI-compatible endpoint (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**, **OpenAI**, **DeepSeek**) and **Anthropic Claude** (`Messages` API).
+  - Three modes: Floating Window, Embedded Right Sidebar, and Full-Screen AI Home with persistent threads and reasoning effort control.
+  - FTS5 + hybrid retrieval with inline citations, Inline AI diff preview, and **agentic page editing wrapped in a single `⌘Z` / `Ctrl+Z` undoable transaction**.
+- **Built-in Local MCP Server**: Exposes `http://127.0.0.1:8789/mcp` (JSON-RPC 2.0) so external AI coding agents (Claude Code, Cursor, etc.) can search, read, create, and update your local Runotion workspace.
+- **Self-Hosted Multi-Device Sync**: Lightweight `runotion-syncd` daemon with HLC conflict resolution over LAN or Tailscale.
+- **Desktop & iOS Ready**: Responsive desktop three-pane shell and iOS native bottom-tab + Bottom Sheet shell, including Linux-to-iOS cross-compilation scripts.
+
+## Workspace Architecture
+
+| Crate | Responsibility |
+| :--- | :--- |
+| `crates/runotion-core` | Domain models (`Page`, `Block`, `Database`), SQLite WAL + FTS5 storage, fractional ordering, templates, Markdown/CSV import & JSON backup |
+| `crates/runotion-agent` | OpenAI-compatible & Anthropic SSE streaming clients, hybrid FTS5 retrieval, agentic tool execution & atomic undo journal |
+| `crates/runotion-sync` | Self-hosted HTTP incremental sync server (`runotion-syncd`) & client with HLC conflict convergence |
+| `crates/runotion-app` | Rune GPU UI shell (Desktop + Mobile), i18n (`zh-CN` / `en-US`), unified SVG icons, and local MCP HTTP server (`:8789`) |
+
+## Quick Start
+
+### Prerequisites
+
+- **Rust toolchain** (Edition 2024 / Rust 1.85+)
+- Linux desktop builds require standard Wayland/X11 & Vulkan/OpenGL dev libraries.
+
+### Build & Run Desktop App
+
+```bash
+git clone https://github.com/JHdehao/runotion.git
+cd runotion
+cargo run --release -p runotion-app --bin runotion-app
+```
+
+Install a Linux desktop launcher (`~/.local/bin/runotion` + `.desktop` entry):
+
+```bash
+bash scripts/install-desktop.sh
+```
+
+### Run Local Sync Server (Optional)
+
+```bash
+RUNOTION_SYNC_BIND=0.0.0.0:8788 RUNOTION_SYNC_TOKEN=your-secret \
+  cargo run --release -p runotion-sync --bin runotion-syncd
+```
+
+Then configure the endpoint (`http://<host>:8788`) and token in **Settings → Sync & Backup**.
+
+### Configure AI Provider
+
+Open **Settings → AI Engine** (or click the gear icon in the AI panel) and pick a preset:
+
+- **Local LLM**: `http://127.0.0.1:11434/v1` (Ollama / LM Studio / vLLM / llama.cpp — API key optional)
+- **OpenAI Compatible**: `https://api.openai.com/v1` (or DeepSeek / OpenRouter / custom proxy)
+- **Anthropic**: `https://api.anthropic.com/v1`
+
+You can also override via environment variables:
+
+```bash
+export RUNOTION_LLM_PROVIDER=openai      # openai | anthropic
+export RUNOTION_LLM_BASE_URL=http://127.0.0.1:11434/v1
+export RUNOTION_LLM_MODEL=qwen2.5:14b
+export RUNOTION_LLM_API_KEY=sk-...       # optional for local endpoints
+```
+
+### Connect via MCP
+
+While Runotion is running, it serves a local MCP JSON-RPC 2.0 endpoint on `127.0.0.1:8789` (override with `RUNOTION_MCP_ADDR` or disable with `RUNOTION_MCP_DISABLED=1`):
+
+```json
+{
+  "mcpServers": {
+    "runotion": {
+      "url": "http://127.0.0.1:8789/mcp"
+    }
+  }
+}
+```
+
+### Development & Verification
+
+```bash
+bash scripts/gate.sh
+```
+
+## Roadmap
+
+- [ ] Prebuilt installers for Linux, macOS, and Windows via GitHub Releases
+- [ ] System keychain integration for API keys
+- [ ] Image block insertion & drag-to-reorder blocks
+- [ ] Full workspace Markdown folder export
+- [ ] Native iOS document picker & App Store release
+
+## License
+
+MIT © [JHdehao](https://github.com/JHdehao) — see [LICENSE](LICENSE).

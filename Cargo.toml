@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/runotion-core",
+    "crates/runotion-agent",
+    "crates/runotion-sync",
+    "crates/runotion-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A local-first, AI-native, Notion-style personal knowledge workspace built in pure Rust"
+repository = "https://github.com/JHdehao/runotion"
+readme = "README.md"
+keywords = ["notion", "notes", "local-first", "ai", "rust"]
+categories = ["gui", "text-editors"]
+
+[workspace.dependencies]
+runotion-core = { path = "crates/runotion-core" }
+runotion-agent = { path = "crates/runotion-agent" }
+runotion-sync = { path = "crates/runotion-sync" }
+
+# Rune UI 统一锁定本机已验证 rev（全仓所有 rune-* 必须同 URL 同 rev）
+rune = { git = "https://github.com/anomalyco/rune", rev = "bfe082560ddb85ff2f2d602021baa255cdd8c4e7" }
+
+# AG-UI 标准协议核心事件类型
+ag-ui-core = "0.1.0"
+
+# 纯 Rust 阻塞 HTTP + rustls/ring（零 OpenSSL，可交叉编译 iOS）
+ureq = { version = "~3.5", default-features = false, features = ["rustls"] }  # 3.6 起 rustls 默认切 aws-lc-rs（需 cmake，iOS 风险），锁 3.5 走 ring
+
+# 纯 Rust 跨端零 OpenSSL 依赖
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7", "serde"] }
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+panic = "deny"
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true

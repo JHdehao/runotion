@@ -1,0 +1,28 @@
+[package]
+name = "runotion-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+hot = ["rune/hot"]
+
+[lints]
+workspace = true
+
+[dependencies]
+runotion-core.workspace = true
+runotion-agent.workspace = true
+runotion-sync.workspace = true
+rune.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# 桌面端启用 Rune 原生系统文件选择器（Linux XDG Portal / macOS NSOpenPanel / Windows IFileDialog），iOS/Android 保持零 dbus 依赖
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rune = { workspace = true, features = ["native-file-dialog"] }

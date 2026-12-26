@@ -1,0 +1,128 @@
+<div align="center">
+  <img src="crates/runotion-app/assets/AppIcon-1024.png" width="88" height="88" alt="Runotion icon" />
+  <h1>Runotion</h1>
+  <p><strong>纯 Rust 打造的本地优先、AI 原生、Notion 风格个人知识工作台。</strong></p>
+  <p>
+    <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />
+    <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+    <img src="https://img.shields.io/badge/Local--First-SQLite%20WAL%20%2B%20FTS5-green" alt="SQLite WAL + FTS5" />
+    <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-black" alt="MCP Ready" />
+  </p>
+</div>
+
+---
+
+Runotion 是一款零 Electron、基于纯 Rust 与 GPU 渲染框架 [Rune](https://github.com/anomalyco/rune) 构建的个人知识与笔记工作台。所有页面、块、多视图数据库与 AI 对话均存储在本地单个 SQLite 数据库中，内置毫秒级 FTS5 全文检索、自托管增量同步服务、本地 MCP 接口，并原生支持本地大模型与云端 API。
+
+## 界面预览
+
+### 桌面端（深炭暗色 + 嵌入式 AI 侧栏 / 纸白浅色）
+
+| 深炭暗色 + 嵌入式 AI | 纸白浅色 |
+| :---: | :---: |
+| ![Desktop Dark](docs/screenshots/desktop-dark-ai.png) | ![Desktop Light](docs/screenshots/desktop-light.png) |
+
+### 移动端（iOS 原生风格布局）
+
+| 一级工作区主页 | 页面阅读态 |
+| :---: | :---: |
+| <img src="docs/screenshots/mobile-home.png" width="320" alt="Mobile Home" /> | <img src="docs/screenshots/mobile-page.png" width="320" alt="Mobile Page" /> |
+
+## 核心特性
+
+- **纯 Rust + GPU 渲染**：零 Electron、零浏览器内核、零 OpenSSL 依赖（`ureq` + `rustls`），全仓 `unsafe_code = "forbid"`，非测试代码严格禁止 `unwrap`/`expect`/`panic`。
+- **克制冷静的 Notion 质感**：
+  - 直角平贴多标签页栏（支持历史前进/后退）与极细悬停拖拽分隔线；
+  - 完整块编辑器：`/` 斜杠命令菜单、行首 Markdown 瞬转、悬停 `+`/`⋮⋮` 块操作句柄、单页字体（默认/衬线/等宽）与小号字/全宽切换；
+  - 空白新建页自动回收：误点「新建页面」但未输入任何内容即离开时，自动清理空标签页与空页面，不占空间；
+  - 全端统一 24×24 线性矢量 SVG 图标、纸白/深炭双主题与中英双语界面。
+- **结构化多视图数据库**：支持 17 种属性类型与 5 种视图（表格 / 看板 / 画廊 / 列表 / 日历）、侧边/居中/底部抽屉预览及 AI 智能填充。
+- **AI 原生工作流（本地模型 + BYOK）**：
+  - 兼容任意 OpenAI 协议接口（**Ollama** / **LM Studio** / **vLLM** / **llama.cpp** / **OpenAI** / **DeepSeek**）及 **Anthropic Claude**；
+  - 浮窗 / 嵌入式右侧栏 / 全屏 AI 主页三态自由切换，支持多会话历史与思考强度档位调节；
+  - 全库检索溯源（Citations）、内联 AI Diff 预览，以及支持 **`⌘Z` / `Ctrl+Z` 单步原子撤销**的 Agentic 自主改写。
+- **内置本地 MCP 端口**：默认监听 `http://127.0.0.1:8789/mcp`（JSON-RPC 2.0），可直接接入 Claude Code、Cursor 等外部 Agent 读写你的本地知识库。
+- **自托管多端增量同步**：附带轻量同步服务端 `runotion-syncd`，支持局域网或 Tailscale 下基于 HLC 的多端冲突收敛。
+
+## 仓库架构
+
+| Crate | 职责 |
+| :--- | :--- |
+| `crates/runotion-core` | 核心领域模型（页面 / 块 / 数据库）、SQLite WAL + FTS5 存储、模板库、Markdown/CSV 导入与 JSON 备份 |
+| `crates/runotion-agent` | OpenAI 兼容与 Anthropic SSE 流式客户端、FTS5 混合检索、Agentic 工具执行与原子撤销事务 |
+| `crates/runotion-sync` | 自托管 HTTP 增量同步服务端（`runotion-syncd`）与客户端 |
+| `crates/runotion-app` | Rune GPU 跨端 UI（桌面 + 移动端）、中英国际化、24×24 矢量图标库与本地 MCP 服务（`:8789`） |
+
+## 快速开始
+
+### 环境要求
+
+- **Rust 工具链**（Edition 2024 / Rust 1.85+）
+- Linux 桌面编译需安装常规 Wayland/X11 与图形开发库。
+
+### 编译并运行桌面端
+
+```bash
+git clone https://github.com/JHdehao/runotion.git
+cd runotion
+cargo run --release -p runotion-app --bin runotion-app
+```
+
+Linux 一键安装到桌面启动器（`~/.local/bin/runotion` 与 `.desktop` 图标）：
+
+```bash
+bash scripts/install-desktop.sh
+```
+
+### 启动自托管同步服务（可选）
+
+```bash
+RUNOTION_SYNC_BIND=0.0.0.0:8788 RUNOTION_SYNC_TOKEN=your-secret \
+  cargo run --release -p runotion-sync --bin runotion-syncd
+```
+
+随后在应用内「**设置 → 同步与备份**」填写地址 `http://<主机IP>:8788` 与 Token 即可自动增量同步。
+
+### 配置 AI 模型
+
+打开应用内「**设置 → AI 引擎**」（或 AI 面板顶栏齿轮图标）：
+
+- **本地模型**：`http://127.0.0.1:11434/v1`（Ollama / LM Studio / vLLM / llama.cpp，API Key 可留空）
+- **OpenAI 兼容**：`https://api.openai.com/v1`（亦支持 DeepSeek / OpenRouter / 自建反代）
+- **Anthropic**：`https://api.anthropic.com/v1`
+
+也支持环境变量覆盖：
+
+```bash
+export RUNOTION_LLM_PROVIDER=openai      # openai | anthropic
+export RUNOTION_LLM_BASE_URL=http://127.0.0.1:11434/v1
+export RUNOTION_LLM_MODEL=qwen2.5:14b
+export RUNOTION_LLM_API_KEY=sk-...       # 本地模型可省略
+```
+
+### 接入本地 MCP
+
+Runotion 运行时默认在 `127.0.0.1:8789` 暴露 MCP 服务（可通过 `RUNOTION_MCP_ADDR` 修改监听地址，或 `RUNOTION_MCP_DISABLED=1` 关闭）：
+
+```json
+{
+  "mcpServers": {
+    "runotion": {
+      "url": "http://127.0.0.1:8789/mcp"
+    }
+  }
+}
+```
+
+### 运行测试与门禁
+
+```bash
+bash scripts/gate.sh
+```
+
+## 开源协议
+
+MIT © [JHdehao](https://github.com/JHdehao) — 详见 [LICENSE](LICENSE)。
