@@ -1616,4 +1616,144 @@ mod tests {
         assert_eq!(rt_mob.state.pages.len(), mob_orig_pages);
         assert!(rt_mob.state.ephemeral_blank_page_id.is_none());
     }
+
+    #[test]
+    fn image_block_insert_decode_resize_caption_and_render() {
+        use runotion_core::{BlockKind, Id};
+        let mut st = AppState::new_in_memory();
+        let first_id = st.active_blocks[0].id.clone();
+
+        // 1) 通过 `/` 斜杠命令插入空图片块并验收占位卡渲染
+        st.slash_menu = Some(crate::state::SlashMenuState {
+            block_id: first_id.clone(),
+            query: "image".into(),
+            selected_idx: 0,
+        });
+        st.execute_slash_command("image");
+        assert!(matches!(
+            st.active_blocks.iter().find(|b| b.id == first_id).map(|b| &b.kind),
+            Some(BlockKind::Image { url: None, .. })
+        ));
+
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find(&format!("img-empty-{first_id}")).is_some());
+        assert!(rt.find(&format!("img-pick-{first_id}")).is_some());
+
+        // 2) 生成真实 32x16 PNG 文件并绑定到图片块
+        let tmp_png = std::env::temp_dir().join(format!("runotion-img-test-{}.png", Id::new()));
+        let rgba = vec![80u8; 32 * 16 * 4];
+        let png_bytes = rune::encode_png_rgba8(32, 16, &rgba).unwrap();
+        std::fs::write(&tmp_png, png_bytes).unwrap();
+
+        rt.update(|s, _| {
+            s.set_block_image_from_path(&first_id, &tmp_png);
+            s.set_block_image_width(&first_id, 75);
+            if let Some(ed) = s.block_edits.get_mut(&first_id) {
+                *ed = rune::TextEdit::new("测试图注");
+            }
+            s.flush_edits_to_store();
+        });
+        rt.frame(0.0);
+
+        let img_block = rt
+            .state
+            .active_blocks
+            .iter()
+            .find(|b| b.id == first_id)
+            .unwrap();
+        let stored_rel = match &img_block.kind {
+            BlockKind::Image {
+                url: Some(rel),
+                caption,
+                width_pct,
+                ..
+            } => {
+                assert_eq!(caption, "测试图注");
+                assert_eq!(*width_pct, 75);
+                rel.clone()
+            }
+            _ => String::new(),
+        };
+        assert!(!stored_rel.is_empty());
+        assert!(rt.find(&format!("img-gpu-{first_id}")).is_some());
+        assert!(rt.find(&format!("img-cap-{first_id}")).is_some());
+
+        // 清理测试生成的临时 PNG 与复制进 media 的文件
+        let _ = std::fs::remove_file(&tmp_png);
+        let copied = crate::resolve_standard_data_dir().join(&stored_rel);
+        let _ = std::fs::remove_file(copied);
+    }
+
+    #[test]
+    fn drag_reorder_blocks_with_indicator_and_undo() {
+        use runotion_core::{BlockKind, Id};
+        let mut st = AppState::new_in_memory();
+        st.create_new_page(None);
+        let b1 = st.active_blocks[0].id.clone();
+        st.insert_block_after(Some(&b1), BlockKind::Paragraph, "第二段");
+        let b2 = st.active_blocks[1].id.clone();
+        st.insert_block_after(Some(&b2), BlockKind::Paragraph, "第三段");
+        let b3 = st.active_blocks[2].id.clone();
+
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.update(|s, _| {
+            s.begin_block_drag(&b3);
+            s.update_block_drag_hover(&b1, runotion_core::editor_ops::DropPlacement::Before);
+        });
+        rt.frame(0.0);
+        assert!(rt.find(&format!("blk-wrap-{b1}")).is_some());
+        assert!(rt.find(&format!("blk-grip-{b3}")).is_some());
+
+        // 放下：把 b3 拖到 b1 上方
+        rt.update(|s, _| {
+            assert!(s.reorder_block_by_drop(
+                &b3,
+                &b1,
+                runotion_core::editor_ops::DropPlacement::Before,
+            ));
+        });
+        let ids: Vec<Id> = rt
+            .state
+            .visible_flat_blocks()
+            .into_iter()
+            .map(|i| i.block_id)
+            .collect();
+        assert_eq!(ids, vec![b3.clone(), b1.clone(), b2.clone()]);
+
+        // ⌘Z 单步原子撤销恢复原顺序
+        rt.update(|s, _| {
+            s.undo();
+        });
+        let restored_ids: Vec<Id> = rt
+            .state
+            .visible_flat_blocks()
+            .into_iter()
+            .map(|i| i.block_id)
+            .collect();
+        assert_eq!(restored_ids, vec![b1, b2, b3]);
+    }
+
+    #[test]
+    fn markdown_workspace_folder_export_and_settings_buttons() {
+        use runotion_core::Id;
+        let mut st = AppState::new_in_memory();
+        let tmp_parent = std::env::temp_dir().join(format!("runotion-md-exp-{}", Id::new()));
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+
+        let report = st.export_markdown_folder(Some(&tmp_parent)).unwrap();
+        assert!(report.pages_exported >= 1);
+        assert!(report.output_dir.join("INDEX.md").is_file());
+        let _ = std::fs::remove_dir_all(&tmp_parent);
+
+        // 验证设置中心「同步与备份」与「AI 引擎」面板均渲染新控件
+        st.open_settings(crate::state::SettingsTab::Sync);
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("sync-export-markdown").is_some());
+
+        rt.update(|s, _| s.open_settings(crate::state::SettingsTab::Ai));
+        rt.frame(0.0);
+        assert!(rt.find("ai-keychain-status").is_some());
+    }
 }

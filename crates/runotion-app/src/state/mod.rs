@@ -1,6 +1,11 @@
 //! Runotion 客户端应用状态机：直连 `runotion-core` SQLite 事务层 + Notion 块编辑与 AI 三态状态
 
-use crate::ai_bridge::{PREF_AI_ALLOW_WRITES, PREF_AI_ROUTE};
+pub mod drag_reorder;
+mod export_md;
+pub mod keychain;
+pub mod media;
+
+use crate::ai_bridge::PREF_AI_ALLOW_WRITES;
 use crate::i18n::Locale;
 use crate::theme::ThemeMode;
 use rune::TextEdit;
@@ -346,6 +351,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         category: "进阶块",
     },
     SlashCommand {
+        id: "image",
+        icon: "🖼",
+        title: "图片 Image",
+        desc: "插入本地 PNG / JPG / WebP / GIF 图片",
+        category: "媒体块",
+    },
+    SlashCommand {
         id: "inline_db",
         icon: "⊞",
         title: "内嵌数据库",
@@ -385,9 +397,16 @@ pub struct AppState {
     pub active_blocks: Vec<Block>,
     pub title_edit: TextEdit,
     pub block_edits: HashMap<Id, TextEdit>,
+    /// 图片块本地路径临时输入缓冲（按块 ID 索引）
+    pub image_path_edits: HashMap<Id, TextEdit>,
+    /// GPU 像素解码缓存（按媒体相对路径或本地路径索引，渲染期 O(1) 零阻塞命中）
+    pub image_cache: HashMap<String, media::CachedImage>,
     pub focused_block_id: Option<Id>,
     /// 桌面端当前鼠标悬停的块 ID（实现 Notion 同款悬停显现 `+` 与 `⋮⋮` 手柄）
     pub hovered_block_id: Option<Id>,
+    /// 拖拽重排状态：正在拖拽的源块与当前蓝线落点
+    pub dragging_block_id: Option<Id>,
+    pub drag_drop_target: Option<drag_reorder::BlockDropTarget>,
     /// 桌面端侧边栏当前悬停行 key（精确区分最近/收藏/私人空间，悬停行显示 `+` 与 `•••`）
     pub hovered_sidebar_row: Option<String>,
     /// 桌面端侧边栏「私人空间」分组头悬停态（隐藏式 `⊞` / `+` 按钮）
@@ -618,8 +637,12 @@ impl AppState {
             active_blocks: Vec::new(),
             title_edit: TextEdit::new(""),
             block_edits: HashMap::new(),
+            image_path_edits: HashMap::new(),
+            image_cache: HashMap::new(),
             focused_block_id: None,
             hovered_block_id: None,
+            dragging_block_id: None,
+            drag_drop_target: None,
             hovered_sidebar_row: None,
             hovered_private_header: false,
             hovered_ai_thread_id: None,
@@ -814,10 +837,10 @@ impl AppState {
                     .block_edits
                     .values()
                     .all(|e| e.text.trim().is_empty())
-                && self
-                    .active_blocks
-                    .iter()
-                    .all(|b| b.content.plain_text().trim().is_empty());
+                && self.active_blocks.iter().all(|b| {
+                    b.content.plain_text().trim().is_empty()
+                        && !matches!(b.kind, BlockKind::Image { .. } | BlockKind::InlineDatabase { .. })
+                });
             title_empty && blocks_empty
         } else {
             if !page.title.trim().is_empty() {
@@ -825,9 +848,10 @@ impl AppState {
             }
             let blocks = self.store.list_blocks(page_id).unwrap_or_default();
             blocks.len() <= 1
-                && blocks
-                    .iter()
-                    .all(|b| b.content.plain_text().trim().is_empty())
+                && blocks.iter().all(|b| {
+                    b.content.plain_text().trim().is_empty()
+                        && !matches!(b.kind, BlockKind::Image { .. } | BlockKind::InlineDatabase { .. })
+                })
         }
     }
 
@@ -1213,6 +1237,8 @@ impl AppState {
         self.nav_view = NavView::Page;
         self.mobile_drawer_open = false;
         self.hovered_block_id = None;
+        self.dragging_block_id = None;
+        self.drag_drop_target = None;
         self.slash_menu = None;
         self.block_menu_id = None;
         self.style_popover_open = false;
@@ -1254,13 +1280,19 @@ impl AppState {
             blocks.push(b);
         }
         self.block_edits.clear();
+        self.image_path_edits.clear();
         for b in &blocks {
-            let mut edit = TextEdit::new(b.content.plain_text());
-            edit.set_single_line(false);
+            let initial_text = match &b.kind {
+                BlockKind::Image { caption, .. } => caption.clone(),
+                _ => b.content.plain_text(),
+            };
+            let mut edit = TextEdit::new(initial_text);
+            edit.set_single_line(matches!(b.kind, BlockKind::Image { .. }));
             self.block_edits.insert(b.id.clone(), edit);
         }
         self.focused_block_id = blocks.first().map(|b| b.id.clone());
         self.active_blocks = blocks;
+        self.preload_active_page_images();
     }
 
     /// 把所有脏 `TextEdit` 同步写回内存 `Block` 和 SQLite（并检测行首 Markdown 瞬转与 `/` 斜杠菜单）
@@ -1300,6 +1332,16 @@ impl AppState {
             };
             if edit.focused {
                 self.focused_block_id = Some(block.id.clone());
+            }
+            if let BlockKind::Image {
+                ref mut caption, ..
+            } = block.kind
+            {
+                if *caption != edit.text {
+                    *caption = edit.text.clone();
+                    changed_blocks.push(block.clone());
+                }
+                continue;
             }
             let current_text = edit.text.clone();
             let old_text = block.content.plain_text();
@@ -1890,6 +1932,20 @@ impl AppState {
                 },
                 true,
             ),
+            "image" => {
+                self.turn_block_into(
+                    &block_id,
+                    BlockKind::Image {
+                        file_id: None,
+                        url: None,
+                        caption: String::new(),
+                        width_pct: 100,
+                    },
+                    true,
+                );
+                self.image_path_edits
+                    .insert(block_id.clone(), TextEdit::new(""));
+            }
             "inline_db" => {
                 self.slash_menu = None;
                 let parent = self.active_page_id.clone();
@@ -2082,16 +2138,30 @@ impl AppState {
             return;
         }
         let allow_writes = self.ai_settings.allow_writes;
-        if let Ok(json) = serde_json::to_string(&route) {
-            let _ = self.store.set_pref(PREF_AI_ROUTE, &json);
-        }
+        let kc = keychain::persist_route_with_keychain(self.store.as_ref(), &route);
         if let Ok(json) = serde_json::to_string(&allow_writes) {
             let _ = self.store.set_pref(PREF_AI_ALLOW_WRITES, &json);
         }
         self.ai.apply_route(route, allow_writes);
+        self.ai.api_key_in_keychain = kc.stored_in_keychain;
         self.ai_settings.error_msg = None;
         self.ai_settings_open = false;
-        self.status_toast = Some(format!("已切换 AI 模型：{}", self.ai.route_label));
+        self.status_toast = Some(if kc.stored_in_keychain {
+            match self.locale {
+                Locale::ZhCn => format!(
+                    "已切换 AI 模型：{}（API Key 已存入{}）",
+                    self.ai.route_label,
+                    kc.backend.label(self.locale)
+                ),
+                Locale::EnUs => format!(
+                    "Switched AI model: {} (API key saved in {})",
+                    self.ai.route_label,
+                    kc.backend.label(self.locale)
+                ),
+            }
+        } else {
+            format!("已切换 AI 模型：{}", self.ai.route_label)
+        });
     }
 
     /// 快捷切换 Agentic 自主写库权限并持久化
@@ -3238,9 +3308,8 @@ impl AppState {
         let mut route = self.ai.route.clone();
         route.reasoning_effort = effort;
         self.ai.apply_route(route.clone(), self.ai.allow_writes);
-        if let Ok(json) = serde_json::to_string(&route) {
-            let _ = self.store.set_pref(PREF_AI_ROUTE, &json);
-        }
+        let kc = keychain::persist_route_with_keychain(self.store.as_ref(), &route);
+        self.ai.api_key_in_keychain = kc.stored_in_keychain;
         self.status_toast = Some(format!("思考强度已调整为：{}", effort.label()));
     }
 
@@ -3266,9 +3335,8 @@ impl AppState {
             route.api_key = None;
         }
         self.ai.apply_route(route.clone(), self.ai.allow_writes);
-        if let Ok(json) = serde_json::to_string(&route) {
-            let _ = self.store.set_pref(PREF_AI_ROUTE, &json);
-        }
+        let kc = keychain::persist_route_with_keychain(self.store.as_ref(), &route);
+        self.ai.api_key_in_keychain = kc.stored_in_keychain;
         self.ai_model_picker_open = false;
         self.status_toast = Some(format!("已切换模型：{}", self.ai.route_label));
     }

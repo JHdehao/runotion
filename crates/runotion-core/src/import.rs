@@ -128,6 +128,22 @@ pub fn parse_markdown_to_blocks(md: &str) -> Vec<(BlockKind, String)> {
             blocks.push((BlockKind::Quote, rest.trim().to_string()));
             continue;
         }
+        if let Some(rest) = trimmed.strip_prefix("![")
+            && let Some((alt, after_alt)) = rest.split_once("](")
+            && let Some(src) = after_alt.strip_suffix(')')
+            && !src.trim().is_empty()
+        {
+            blocks.push((
+                BlockKind::Image {
+                    file_id: None,
+                    url: Some(src.trim().to_string()),
+                    caption: alt.trim().to_string(),
+                    width_pct: 100,
+                },
+                String::new(),
+            ));
+            continue;
+        }
         blocks.push((BlockKind::Paragraph, line.to_string()));
     }
 

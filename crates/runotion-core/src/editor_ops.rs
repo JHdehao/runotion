@@ -266,6 +266,99 @@ pub fn compute_outdent(blocks: &[Block], block_id: &Id) -> Option<(Option<Id>, S
     Some((grand_parent, new_pos))
 }
 
+/// 拖拽放置相对目标块的位置（上方 / 下方）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPlacement {
+    Before,
+    After,
+}
+
+/// 判断 `candidate_id` 是否为 `ancestor_id` 的子孙块（防止拖拽形成循环嵌套）
+pub fn is_descendant_block(blocks: &[Block], ancestor_id: &Id, candidate_id: &Id) -> bool {
+    let mut cursor = blocks
+        .iter()
+        .find(|b| &b.id == candidate_id)
+        .and_then(|b| b.parent_block_id.clone());
+    let mut hops = 0usize;
+    while let Some(pid) = cursor {
+        if &pid == ancestor_id {
+            return true;
+        }
+        hops += 1;
+        if hops > blocks.len() {
+            break;
+        }
+        cursor = blocks
+            .iter()
+            .find(|b| b.id == pid)
+            .and_then(|b| b.parent_block_id.clone());
+    }
+    false
+}
+
+/// 计算拖拽重排后的 `(新 parent_block_id, 新 position)`；
+/// 拖到自身、拖入自身子孙、或相对顺序未变化时返回 `None`。
+pub fn compute_reorder_block(
+    blocks: &[Block],
+    dragged_id: &Id,
+    target_id: &Id,
+    placement: DropPlacement,
+) -> Option<(Option<Id>, String)> {
+    if dragged_id == target_id || is_descendant_block(blocks, dragged_id, target_id) {
+        return None;
+    }
+    let dragged = blocks.iter().find(|b| &b.id == dragged_id)?;
+    let target = blocks.iter().find(|b| &b.id == target_id)?;
+    let new_parent = target.parent_block_id.clone();
+
+    // 同一父级下如果已经在目标紧邻位置，跳过无意义写入
+    if dragged.parent_block_id == new_parent {
+        let mut all_siblings: Vec<&Block> = blocks
+            .iter()
+            .filter(|b| b.parent_block_id == new_parent)
+            .collect();
+        all_siblings.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+        if let (Some(d_idx), Some(t_idx)) = (
+            all_siblings.iter().position(|b| &b.id == dragged_id),
+            all_siblings.iter().position(|b| &b.id == target_id),
+        ) {
+            let already_there = match placement {
+                DropPlacement::Before => d_idx + 1 == t_idx,
+                DropPlacement::After => t_idx + 1 == d_idx,
+            };
+            if already_there {
+                return None;
+            }
+        }
+    }
+
+    let mut siblings: Vec<&Block> = blocks
+        .iter()
+        .filter(|b| b.parent_block_id == new_parent && &b.id != dragged_id)
+        .collect();
+    siblings.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+
+    let t_idx = siblings.iter().position(|b| &b.id == target_id)?;
+    let new_pos = match placement {
+        DropPlacement::Before => {
+            let prev = if t_idx > 0 {
+                Some(siblings[t_idx - 1].position.as_str())
+            } else {
+                None
+            };
+            let next = Some(siblings[t_idx].position.as_str());
+            position::between(prev, next)
+        }
+        DropPlacement::After => {
+            let prev = Some(siblings[t_idx].position.as_str());
+            let next = siblings.get(t_idx + 1).map(|b| b.position.as_str());
+            position::between(prev, next)
+        }
+    };
+
+    Some((new_parent, new_pos))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -354,5 +447,54 @@ mod tests {
         let (l, r) = split_plain_at("你好世界", 4); // 4 落在 '好' 中间，自动安全回退到 3
         assert_eq!(l, "你");
         assert_eq!(r, "好世界");
+    }
+
+    #[test]
+    fn drag_reorder_moves_blocks_and_blocks_cycles() {
+        let mut blocks = vec![
+            mk("b1", None, BlockKind::Paragraph, "M"),
+            mk("b2", None, BlockKind::Paragraph, "V"),
+            mk("b3", None, BlockKind::Paragraph, "Z"),
+            mk("c1", Some("b1"), BlockKind::Paragraph, "M"),
+        ];
+
+        // b3 拖到 b1 之前
+        let (p, pos) = compute_reorder_block(
+            &blocks,
+            &Id::from_raw("b3"),
+            &Id::from_raw("b1"),
+            DropPlacement::Before,
+        )
+        .unwrap();
+        assert_eq!(p, None);
+        assert!(pos.as_str() < "M");
+        blocks[2].position = pos;
+
+        // 展平顺序应为 b3, b1, c1, b2
+        let flat = flatten_visible_blocks(&blocks);
+        let ids: Vec<&str> = flat.iter().map(|i| i.block_id.as_str()).collect();
+        assert_eq!(ids, vec!["b3", "b1", "c1", "b2"]);
+
+        // 禁止把父块 b1 拖到自身子块 c1 附近形成循环
+        assert_eq!(
+            compute_reorder_block(
+                &blocks,
+                &Id::from_raw("b1"),
+                &Id::from_raw("c1"),
+                DropPlacement::After,
+            ),
+            None
+        );
+
+        // b3 已经在 b1 正前方：再次拖到 b1 Before 返回 None（无意义操作）
+        assert_eq!(
+            compute_reorder_block(
+                &blocks,
+                &Id::from_raw("b3"),
+                &Id::from_raw("b1"),
+                DropPlacement::Before,
+            ),
+            None
+        );
     }
 }

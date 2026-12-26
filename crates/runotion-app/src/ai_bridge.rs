@@ -68,6 +68,8 @@ pub struct AiRuntime {
     pub history: Vec<ChatMessage>,
     /// Agentic 自主写库开关
     pub allow_writes: bool,
+    /// 当前路由的 API Key 是否已安全存入系统钥匙串（而非明文落盘 SQLite）
+    pub api_key_in_keychain: bool,
     /// 离线回放模式（测试/截图场景保持离线，不发起网络请求）
     pub offline_demo: bool,
     pub active: Option<ActiveRun>,
@@ -231,6 +233,7 @@ impl AiRuntime {
             thread_id: Id::new(),
             history: Vec::new(),
             allow_writes: true,
+            api_key_in_keychain: false,
             offline_demo,
             active: None,
             dispatch: None,
@@ -238,18 +241,14 @@ impl AiRuntime {
         }
     }
 
-    /// 生产：优先环境变量覆盖，否则读取 SQLite `app_prefs`，缺省连接本地 OpenAI 兼容端点
+    /// 生产：优先环境变量覆盖，否则读取 SQLite `app_prefs` + 系统钥匙串，缺省连接本地 OpenAI 兼容端点
     pub fn from_store_and_env(store: &SqliteStore) -> Self {
-        let route = if has_env_route_override() {
-            ModelRoute::from_env().unwrap_or_default()
+        let (route, key_in_kc) = if has_env_route_override() {
+            (ModelRoute::from_env().unwrap_or_default(), false)
         } else {
-            store
-                .get_pref(PREF_AI_ROUTE)
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<ModelRoute>(&raw).ok())
-                .filter(|r| r.validate().is_ok())
-                .unwrap_or_default()
+            crate::state::keychain::load_route_with_keychain(store)
+                .filter(|(r, _)| r.validate().is_ok())
+                .unwrap_or_else(|| (ModelRoute::default(), false))
         };
         let allow_writes = store
             .get_pref(PREF_AI_ALLOW_WRITES)
@@ -259,6 +258,7 @@ impl AiRuntime {
             .unwrap_or(true);
         let mut rt = Self::with_engine(AgentEngine::new(route), false);
         rt.allow_writes = allow_writes;
+        rt.api_key_in_keychain = key_in_kc;
         rt
     }
 

@@ -149,9 +149,9 @@ bash scripts/gate.sh
 ## Roadmap
 
 - [x] Prebuilt native binaries for macOS, Linux, Windows, iOS, and Android via GitHub Releases (`v0.1.1`)
-- [ ] System keychain integration for API keys
-- [ ] Image block insertion & drag-to-reorder blocks
-- [ ] Full workspace Markdown folder export
+- [x] System keychain integration for API keys (macOS Keychain, Linux Secret Service, Windows DPAPI)
+- [x] Image block insertion & drag-to-reorder blocks
+- [x] Full workspace Markdown folder export (with assets & database CSVs)
 - [ ] Native iOS document picker & App Store release
 
 ## Disclaimer

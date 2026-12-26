@@ -13,3 +13,4 @@
 .cargo/config.toml
 .cc-worktrees/
 .cc-logs/
+.nanolize/

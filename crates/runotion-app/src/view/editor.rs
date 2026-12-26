@@ -1,12 +1,13 @@
 //! 1:1 Notion 页面工作区 + 高质量逐块编辑器（含桌面手柄、`/` 斜杠菜单、Inline AI 紫光 Diff、移动端键盘工具条）
 
 use crate::i18n::Locale;
+use crate::state::drag_reorder::BlockDragPayload;
 use crate::state::{AiPanelMode, AppState, NavView};
 use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, Icon, ScrollSpec, col, el, row, text, text_input};
-use runotion_core::editor_ops::FlatBlockItem;
+use runotion_core::editor_ops::{DropPlacement, FlatBlockItem};
 use runotion_core::{Block, BlockKind, Id, Page, PageCover, PageKind};
 
 pub fn page_workspace_view(
@@ -226,6 +227,9 @@ pub fn page_workspace_view(
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
+        })
+        .on_drop_files(|st: &mut AppState, paths, _tx| {
+            st.handle_dropped_files_on_page(paths);
         })
         .child(scroll_inner);
 
@@ -465,9 +469,45 @@ fn render_block_row(
     let bid_add = block.id.clone();
     let bid_menu = block.id.clone();
     let bid_hover = block.id.clone();
+    let bid_drag = block.id.clone();
+    let bid_drag_start = block.id.clone();
+    let bid_accept = block.id.clone();
+    let bid_drop_hover = block.id.clone();
+    let bid_drop = block.id.clone();
     let indent_px = (item.depth as f32) * 24.0;
+    let is_being_dragged = s.dragging_block_id.as_ref() == Some(&block.id);
+    let drop_line = s
+        .drag_drop_target
+        .as_ref()
+        .filter(|dt| dt.target_block_id == block.id)
+        .map(|dt| dt.placement);
     let show_handles = s.hovered_block_id.as_ref() == Some(&block.id)
-        || s.block_menu_id.as_ref() == Some(&block.id);
+        || s.block_menu_id.as_ref() == Some(&block.id)
+        || is_being_dragged;
+
+    let preview_label = {
+        let plain = block.content.plain_text();
+        let trimmed = plain.trim();
+        if !trimmed.is_empty() {
+            let mut out: String = trimmed.chars().take(24).collect();
+            if trimmed.chars().count() > 24 {
+                out.push('…');
+            }
+            out
+        } else {
+            match &block.kind {
+                BlockKind::Image { caption, .. } if !caption.trim().is_empty() => {
+                    format!("🖼 {}", caption.trim())
+                }
+                BlockKind::Image { .. } => s.locale.t("🖼 图片块", "🖼 Image").to_string(),
+                BlockKind::Divider => s.locale.t("— 分割线", "— Divider").to_string(),
+                BlockKind::InlineDatabase { .. } => {
+                    s.locale.t("⊞ 内嵌数据库", "⊞ Database").to_string()
+                }
+                _ => s.locale.t("移动块", "Move block").to_string(),
+            }
+        }
+    };
 
     // 标题块顶部间距放在整行上，确保左侧 `+ ⋮⋮` 手柄始终对准标题第一行中线
     let row_pt = match block.kind {
@@ -490,6 +530,9 @@ fn render_block_row(
         .pt(row_pt)
         .pb(2.0)
         .gap(4.0);
+    if is_being_dragged {
+        row_el = row_el.opacity(0.42);
+    }
 
     if !m.is_mobile() {
         row_el = row_el.on_hover_change(move |st: &mut AppState, entered, _tx| {
@@ -512,7 +555,7 @@ fn render_block_row(
                         .center()
                         .hover(t.hover)
                         .cursor(Cursor::Pointer)
-                        .help("在下方插入块")
+                        .help(s.locale.t("在下方插入块", "Add block below"))
                         .on_press(move |st: &mut AppState| {
                             st.insert_block_after(Some(&bid_add), BlockKind::Paragraph, "");
                         })
@@ -524,8 +567,23 @@ fn render_block_row(
                         .radius(radius::XS)
                         .center()
                         .hover(t.hover)
-                        .cursor(Cursor::Pointer)
-                        .help("块菜单（Ask AI / 转换 / 移动 / 删除）")
+                        .cursor(if is_being_dragged {
+                            Cursor::Grabbing
+                        } else {
+                            Cursor::Grab
+                        })
+                        .help(s.locale.t(
+                            "拖拽排序，或点击打开块菜单",
+                            "Drag to reorder, or click for block menu",
+                        ))
+                        .drag_payload(BlockDragPayload { block_id: bid_drag })
+                        .drag_preview_label(preview_label)
+                        .on_payload_drag_start(move |st: &mut AppState, _p, _tx| {
+                            st.begin_block_drag(&bid_drag_start);
+                        })
+                        .on_payload_drag_end(|st: &mut AppState, _outcome, _tx| {
+                            st.end_block_drag();
+                        })
                         .on_press(move |st: &mut AppState| {
                             st.block_menu_id = if st.block_menu_id.as_ref() == Some(&bid_menu) {
                                 None
@@ -542,7 +600,58 @@ fn render_block_row(
     }
 
     let body = render_block_body(s, block, item, typo, t, m);
-    row_el.child(el().grow(1.0).shrink().min_w(0.0).child(body))
+    let content_row = row_el.child(el().grow(1.0).shrink().min_w(0.0).child(body));
+
+    let mut wrapper = col()
+        .key(format!("blk-wrap-{}", block.id))
+        .w_full()
+        .accepts_payload(move |_st: &AppState, payload| {
+            payload
+                .downcast_ref::<BlockDragPayload>()
+                .is_some_and(|p| p.block_id != bid_accept)
+        })
+        .on_payload_hover(move |st: &mut AppState, hover, _tx| {
+            if hover.left() {
+                st.clear_block_drag_hover(&bid_drop_hover);
+            } else if let Some(pt) = hover.point() {
+                let placement = if pt.y < pt.h * 0.5 {
+                    DropPlacement::Before
+                } else {
+                    DropPlacement::After
+                };
+                st.update_block_drag_hover(&bid_drop_hover, placement);
+            }
+        })
+        .on_payload_drop_as(
+            move |st: &mut AppState, payload: &BlockDragPayload, pt, _tx| {
+                let placement = if pt.y < pt.h * 0.5 {
+                    DropPlacement::Before
+                } else {
+                    DropPlacement::After
+                };
+                let _ = st.reorder_block_by_drop(&payload.block_id, &bid_drop, placement);
+            },
+        );
+
+    let line_pl = indent_px + if m.is_mobile() { 0.0 } else { 46.0 };
+    if drop_line == Some(DropPlacement::Before) {
+        wrapper = wrapper.child(drop_indicator_line(line_pl, t));
+    }
+    wrapper = wrapper.child(content_row);
+    if drop_line == Some(DropPlacement::After) {
+        wrapper = wrapper.child(drop_indicator_line(line_pl, t));
+    }
+    wrapper
+}
+
+fn drop_indicator_line(left_pad: f32, t: &NotionTheme) -> El {
+    row()
+        .w_full()
+        .pl(left_pad)
+        .h(6.0)
+        .center_y()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(t.blue).shrink())
+        .child(el().grow(1.0).h(2.5).radius(1.5).fill(t.blue))
 }
 
 fn render_block_body(
@@ -767,6 +876,8 @@ fn render_block_body(
         BlockKind::InlineDatabase { database_id } => {
             crate::view::database::inline_database_block_view(s, database_id, t, m)
         }
+
+        BlockKind::Image { .. } => crate::view::editor_image::render_image_block(s, block, t, m),
 
         _ => block_text_input(
             s,
@@ -1199,6 +1310,31 @@ fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
                 )
             },
         ))
+        .child({
+            let b_img = block_id.clone();
+            menu_row(
+                "bm-image",
+                "🖼",
+                "转为图片块",
+                false,
+                false,
+                t,
+                move |st| {
+                    st.turn_block_into(
+                        &b_img,
+                        BlockKind::Image {
+                            file_id: None,
+                            url: None,
+                            caption: String::new(),
+                            width_pct: 100,
+                        },
+                        false,
+                    );
+                    st.image_path_edits
+                        .insert(b_img.clone(), rune::TextEdit::new(""));
+                },
+            )
+        })
         .child(el().w_full().h(1.0).my(3.0).fill(t.divider))
         .child(menu_row(
             "bm-up",
