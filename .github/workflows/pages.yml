@@ -26,12 +26,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Assemble static site
+      - name: Assemble static site (with same-origin launch film)
         run: |
-          mkdir -p _site/assets _site/screenshots
+          mkdir -p _site/assets _site/screenshots _site/media
           cp site/index.html _site/index.html
           cp crates/runotion-app/assets/AppIcon-1024.png _site/assets/AppIcon-1024.png
           cp -r docs/screenshots/* _site/screenshots/
+          curl -fSL "https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-launch-1080p.mp4" \
+            -o _site/media/runotion-launch-1080p.mp4
+          ls -lh _site/media/runotion-launch-1080p.mp4
           touch _site/.nojekyll
 
       - name: Setup Pages
