@@ -31,6 +31,12 @@ https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
 | :---: | :---: |
 | ![Desktop Dark](docs/screenshots/en/desktop-dark-ai.png) | ![Desktop Light](docs/screenshots/en/desktop-light.png) |
 
+### Database Editor & Codebase Docs
+
+| Structured Database (Table + Side Peek Editor) | Codebase & Architecture Docs (Dark) |
+| :---: | :---: |
+| ![Database Editor](docs/screenshots/en/desktop-db-table.png) | ![Codebase Docs](docs/screenshots/en/desktop-code.png) |
+
 ### Mobile (iOS Native-Style Workspace)
 
 | Workspace Home | Page Reader |

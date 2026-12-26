@@ -208,6 +208,339 @@ pub fn initial_state_from_env() -> AppState {
             st.nav_view = NavView::Page;
             st
         }
+        Some("en-desktop-db-table") => {
+            use runotion_core::{
+                AiAutofillConfig, BlockKind, CreatePageInput, DbProperty, DbView, DbViewConfig,
+                DbViewType, Id, PageKind, PageStyle, PropertyConfig, PropertyType, PropertyValue,
+                RichText, SelectOption, Store,
+            };
+
+            let mut st = AppState::new_in_memory();
+            seed_english_demo(&mut st);
+
+            if let Ok(db) = st.store.create_page(CreatePageInput {
+                parent_id: None,
+                kind: PageKind::Database,
+                title: "Product Roadmap & Tasks".to_string(),
+                icon: Some("🗂️".to_string()),
+                cover: None,
+                style: PageStyle {
+                    full_width: true,
+                    ..Default::default()
+                },
+                after_id: None,
+            }) {
+                let add_p = |name: &str,
+                                 pt: PropertyType,
+                                 cfg: PropertyConfig,
+                                 ai: Option<AiAutofillConfig>,
+                                 pos: &str|
+                 -> Id {
+                    let id = Id::new();
+                    let _ = st.store.upsert_db_property(&DbProperty {
+                        id: id.clone(),
+                        database_id: db.id.clone(),
+                        name: name.to_string(),
+                        prop_type: pt,
+                        config: cfg,
+                        ai_autofill: ai,
+                        position: pos.to_string(),
+                        updated_at: 0,
+                        hlc: String::new(),
+                    });
+                    id
+                };
+
+                let _p_title = add_p("Task", PropertyType::Title, PropertyConfig::default(), None, "a0");
+                let p_status = add_p(
+                    "Status",
+                    PropertyType::Status,
+                    PropertyConfig {
+                        options: vec![
+                            SelectOption::new("Backlog", "gray"),
+                            SelectOption::new("In Progress", "blue"),
+                            SelectOption::new("Review", "purple"),
+                            SelectOption::new("Done", "green"),
+                        ],
+                        ..Default::default()
+                    },
+                    None,
+                    "a1",
+                );
+                let p_prio = add_p(
+                    "Priority",
+                    PropertyType::Select,
+                    PropertyConfig {
+                        options: vec![
+                            SelectOption::new("P0 Urgent", "red"),
+                            SelectOption::new("P1 High", "orange"),
+                            SelectOption::new("P2 Normal", "blue"),
+                        ],
+                        ..Default::default()
+                    },
+                    None,
+                    "a2",
+                );
+                let p_hours = add_p("Est. Hours", PropertyType::Number, PropertyConfig::default(), None, "a3");
+                let p_due = add_p("Due Date", PropertyType::Date, PropertyConfig::default(), None, "a4");
+                let _p_formula = add_p(
+                    "Effort",
+                    PropertyType::Formula,
+                    PropertyConfig {
+                        formula_expr: Some(
+                            "if(prop(\"Est. Hours\") >= 4, \"Deep Focus\", \"Quick Win\")".to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                    None,
+                    "a5",
+                );
+                let p_ai = add_p(
+                    "AI Action Plan",
+                    PropertyType::Text,
+                    PropertyConfig::default(),
+                    Some(AiAutofillConfig {
+                        prompt: "Draft the next concrete engineering step.".to_string(),
+                        auto_on_new_row: false,
+                    }),
+                    "a6",
+                );
+
+                for (idx, (vname, vt, cfg)) in [
+                    ("Table", DbViewType::Table, DbViewConfig::default()),
+                    (
+                        "Board",
+                        DbViewType::Board,
+                        DbViewConfig {
+                            group_by_property_id: Some(p_status.clone()),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "Calendar",
+                        DbViewType::Calendar,
+                        DbViewConfig {
+                            date_property_id: Some(p_due.clone()),
+                            ..Default::default()
+                        },
+                    ),
+                    ("List", DbViewType::List, DbViewConfig::default()),
+                    ("Gallery", DbViewType::Gallery, DbViewConfig::default()),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let _ = st.store.upsert_db_view(&DbView {
+                        id: Id::new(),
+                        database_id: db.id.clone(),
+                        name: vname.to_string(),
+                        view_type: vt,
+                        config: cfg,
+                        position: format!("a{idx}"),
+                        updated_at: 0,
+                        hlc: String::new(),
+                    });
+                }
+
+                let rows = [
+                    (
+                        "Ship SQLite WAL + FTS5 Incremental Sync",
+                        "In Progress",
+                        "P0 Urgent",
+                        4.0_f64,
+                        "2026-12-28",
+                        "Benchmark HLC conflict merge under 10k block edits and verify LAN sync latency.",
+                        "All pages, blocks, and database properties converge deterministically via HLC timestamps without cloud lock-in.",
+                    ),
+                    (
+                        "Expose Built-in Streamable HTTP MCP Server",
+                        "Review",
+                        "P1 High",
+                        2.0_f64,
+                        "2026-12-29",
+                        "Verify search_pages, get_page, and append_block JSON-RPC tools from Claude Code.",
+                        "Listening on http://127.0.0.1:8789/mcp with live UI refresh callback.",
+                    ),
+                    (
+                        "Unify 24×24 Vector SVG Icons Across Platforms",
+                        "Done",
+                        "P1 High",
+                        3.0_f64,
+                        "2026-12-26",
+                        "Audit Retina 2× stroke crispness across Linux, macOS, and iOS.",
+                        "Zero emoji chrome in navigation; unified vector strokes.",
+                    ),
+                    (
+                        "Add Inline Codebase & Markdown Exporter",
+                        "Backlog",
+                        "P2 Normal",
+                        1.5_f64,
+                        "2027-01-03",
+                        "Support fenced code blocks and database CSV round-trip export.",
+                        "Preserve block order and frontmatter metadata.",
+                    ),
+                ];
+
+                let mut first_row_id: Option<Id> = None;
+                for (title, status, prio, hrs, due, ai_txt, note) in rows {
+                    let vals = vec![
+                        (p_status.clone(), PropertyValue::Status { value: status.to_string() }),
+                        (p_prio.clone(), PropertyValue::Select { value: prio.to_string() }),
+                        (p_hours.clone(), PropertyValue::Number { value: hrs }),
+                        (p_due.clone(), PropertyValue::Date { start: due.to_string(), end: None }),
+                        (p_ai.clone(), PropertyValue::Text { value: ai_txt.to_string() }),
+                    ];
+                    if let Ok(r) = st.store.create_db_row(&db.id, title.to_string(), &vals) {
+                        if first_row_id.is_none() {
+                            first_row_id = Some(r.page.id.clone());
+                        }
+                        let _ = st.store.create_block(
+                            &r.page.id,
+                            None,
+                            None,
+                            BlockKind::Paragraph,
+                            RichText::from_plain(note),
+                        );
+                    }
+                }
+
+                st.reload_sidebar();
+                st.select_page(&db.id);
+                if let Some(rid) = first_row_id {
+                    st.open_row_peek(&db.id, &rid);
+                }
+            }
+            st
+        }
+        Some("en-desktop-code") => {
+            use runotion_core::{BlockKind, CreatePageInput, PageKind, PageStyle, RichText, Store};
+
+            let mut st = AppState::new_in_memory();
+            seed_english_demo(&mut st);
+            st.theme_mode = ThemeMode::Dark;
+
+            if let Ok(page) = st.store.create_page(CreatePageInput {
+                parent_id: None,
+                kind: PageKind::Page,
+                title: "Codebase & Architecture Docs".to_string(),
+                icon: Some("⌘".to_string()),
+                cover: None,
+                style: PageStyle::default(),
+                after_id: None,
+            }) {
+                let blocks = [
+                    (
+                        BlockKind::Callout {
+                            icon: "⚡".to_string(),
+                            color: "blue".to_string(),
+                        },
+                        "Zero Electron, zero OpenSSL, `#![forbid(unsafe_code)]`. All workspace data is stored in a single local SQLite WAL + FTS5 database.",
+                    ),
+                    (BlockKind::Heading { level: 2 }, "1. Core Storage & FTS5 Retrieval"),
+                    (
+                        BlockKind::Code {
+                            language: "rust".to_string(),
+                        },
+                        "let store = SqliteStore::open(\"workspace.db\", \"macbook\")?;\nlet hits = store.search_fts5(\"atomic undo\", 12)?;\nfor hit in hits {\n    println!(\"[{}] {}\", hit.page_id, hit.snippet);\n}",
+                    ),
+                    (BlockKind::Heading { level: 2 }, "2. Built-in Local MCP Server (:8789)"),
+                    (
+                        BlockKind::Code {
+                            language: "json".to_string(),
+                        },
+                        "{\n  \"mcpServers\": {\n    \"runotion\": { \"url\": \"http://127.0.0.1:8789/mcp\" }\n  }\n}",
+                    ),
+                    (BlockKind::Heading { level: 2 }, "3. Build & Release Checklist"),
+                    (BlockKind::Todo { checked: true }, "Zero unwrap / expect / panic across non-test crates"),
+                    (BlockKind::Todo { checked: true }, "Self-hosted HLC sync daemon (runotion-syncd)"),
+                    (
+                        BlockKind::Code {
+                            language: "bash".to_string(),
+                        },
+                        "cargo run --release -p runotion-app --bin runotion-app",
+                    ),
+                ];
+                let mut last_bid: Option<runotion_core::Id> = None;
+                for (kind, txt) in blocks {
+                    if let Ok(created) = st.store.create_block(
+                        &page.id,
+                        None,
+                        last_bid.as_ref(),
+                        kind,
+                        RichText::from_plain(txt),
+                    ) {
+                        last_bid = Some(created.id);
+                    }
+                }
+                st.reload_sidebar();
+                st.select_page(&page.id);
+            }
+            st
+        }
+        Some("desktop-code") => {
+            use runotion_core::{BlockKind, CreatePageInput, PageKind, PageStyle, RichText, Store};
+
+            let mut st = AppState::new_in_memory();
+            st.theme_mode = ThemeMode::Dark;
+
+            if let Ok(page) = st.store.create_page(CreatePageInput {
+                parent_id: None,
+                kind: PageKind::Page,
+                title: "代码库与架构文档".to_string(),
+                icon: Some("⌘".to_string()),
+                cover: None,
+                style: PageStyle::default(),
+                after_id: None,
+            }) {
+                let blocks = [
+                    (
+                        BlockKind::Callout {
+                            icon: "⚡".to_string(),
+                            color: "blue".to_string(),
+                        },
+                        "零 Electron、零 OpenSSL、全仓 `#![forbid(unsafe_code)]`。所有页面、块与数据库均落盘在本地单文件 SQLite WAL + FTS5。",
+                    ),
+                    (BlockKind::Heading { level: 2 }, "1. 核心存储与 FTS5 全文检索"),
+                    (
+                        BlockKind::Code {
+                            language: "rust".to_string(),
+                        },
+                        "let store = SqliteStore::open(\"workspace.db\", \"desktop\")?;\nlet hits = store.search_fts5(\"原子撤销\", 12)?;\nfor hit in hits {\n    println!(\"[{}] {}\", hit.page_id, hit.snippet);\n}",
+                    ),
+                    (BlockKind::Heading { level: 2 }, "2. 内置本地 MCP 接口（:8789）"),
+                    (
+                        BlockKind::Code {
+                            language: "json".to_string(),
+                        },
+                        "{\n  \"mcpServers\": {\n    \"runotion\": { \"url\": \"http://127.0.0.1:8789/mcp\" }\n  }\n}",
+                    ),
+                    (BlockKind::Heading { level: 2 }, "3. 本地编译与运行"),
+                    (BlockKind::Todo { checked: true }, "非测试代码零 unwrap / expect / panic"),
+                    (BlockKind::Todo { checked: true }, "自托管 HLC 多端增量同步（runotion-syncd）"),
+                    (
+                        BlockKind::Code {
+                            language: "bash".to_string(),
+                        },
+                        "cargo run --release -p runotion-app --bin runotion-app",
+                    ),
+                ];
+                let mut last_bid: Option<runotion_core::Id> = None;
+                for (kind, txt) in blocks {
+                    if let Ok(created) = st.store.create_block(
+                        &page.id,
+                        None,
+                        last_bid.as_ref(),
+                        kind,
+                        RichText::from_plain(txt),
+                    ) {
+                        last_bid = Some(created.id);
+                    }
+                }
+                st.reload_sidebar();
+                st.select_page(&page.id);
+            }
+            st
+        }
         Some("en-desktop-ai-home") => {
             let mut st = AppState::new_in_memory();
             seed_english_demo(&mut st);

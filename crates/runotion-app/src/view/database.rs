@@ -1,5 +1,6 @@
 //! Phase 3：Notion 1:1 数据库视图引擎（Full-page & Inline Database + 5 视图 + Side/Center Peek / Mobile Bottom Sheet + AI Autofill）
 
+use crate::i18n::Locale;
 use crate::state::{AppState, PeekMode, RowPeekState};
 use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
 use crate::viewport::LayoutMetrics;
@@ -38,8 +39,8 @@ pub fn full_page_database_view(
                 .child(
                     text_input(&s.title_edit, typo.h1)
                         .key("page-title-input")
-                        .label("数据库标题")
-                        .placeholder("无标题数据库", t.ink_placeholder)
+                        .label(s.locale.t("数据库标题", "Database Title"))
+                        .placeholder(s.locale.t("无标题数据库", "Untitled Database"), t.ink_placeholder)
                         .color(t.ink)
                         .grow(1.0)
                         .shrink()
@@ -70,7 +71,7 @@ pub fn full_page_database_view(
 
     if let Some(qr) = &s.db_query {
         let body = match active_vt {
-            DbViewType::Table => render_table_view(&page.id, qr, t, m, false),
+            DbViewType::Table => render_table_view(&page.id, qr, s.locale, t, m, false),
             DbViewType::Board => render_board_view(&page.id, qr, t, m),
             DbViewType::Calendar => {
                 render_calendar_view(&page.id, qr, s.db_cal_year, s.db_cal_month, t, m)
@@ -181,8 +182,18 @@ pub fn inline_database_block_view(
             el().w_full()
                 .px(8.0)
                 .py(6.0)
-                .child(render_table_view(database_id, &qr, t, m, true)),
+                .child(render_table_view(database_id, &qr, s.locale, t, m, true)),
         )
+}
+
+fn view_type_label(vt: DbViewType, locale: Locale) -> &'static str {
+    match vt {
+        DbViewType::Table => locale.t("表格", "Table"),
+        DbViewType::Board => locale.t("看板", "Board"),
+        DbViewType::Calendar => locale.t("日历", "Calendar"),
+        DbViewType::List => locale.t("列表", "List"),
+        DbViewType::Gallery => locale.t("画廊", "Gallery"),
+    }
 }
 
 fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics) -> El {
@@ -190,6 +201,7 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
     for v in &s.db_views {
         let active = s.active_db_view_id.as_ref() == Some(&v.id);
         let vid = v.id.clone();
+        let vt_lbl = view_type_label(v.view_type, s.locale);
         tabs = tabs.child(
             el().key(format!("db-tab-{}", v.view_type.as_str()))
                 .h(30.0)
@@ -206,9 +218,9 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
                 .on_press(move |st: &mut AppState| st.select_db_view(&vid))
                 .child(
                     text(if m.is_mobile() {
-                        v.view_type.label().to_string()
+                        vt_lbl.to_string()
                     } else {
-                        format!("{} {}", v.view_type.icon(), v.view_type.label())
+                        format!("{} {}", v.view_type.icon(), vt_lbl)
                     })
                     .font(if active {
                         ui_ty::SIDEBAR_ACTIVE
@@ -221,13 +233,13 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
     }
 
     let filter_label = match &s.db_filter_status {
-        Some(v) => format!("筛选: {v}"),
-        None => "筛选".to_string(),
+        Some(v) => format!("{}: {v}", s.locale.t("筛选", "Filter")),
+        None => s.locale.t("筛选", "Filter").to_string(),
     };
     let sort_label = match s.db_sort_asc {
-        Some(true) => "排序 ↑",
-        Some(false) => "排序 ↓",
-        None => "排序",
+        Some(true) => s.locale.t("排序 ↑", "Sort ↑"),
+        Some(false) => s.locale.t("排序 ↓", "Sort ↓"),
+        None => s.locale.t("排序", "Sort"),
     };
     let db_new = db_id.clone();
 
@@ -244,8 +256,8 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
                 .child(
                     text_input(&s.db_search, ui_ty::MICRO)
                         .key("db-search-input")
-                        .label("搜索记录")
-                        .placeholder("搜索记录...", t.ink_placeholder)
+                        .label(s.locale.t("搜索记录", "Search records"))
+                        .placeholder(s.locale.t("搜索记录...", "Search records..."), t.ink_placeholder)
                         .color(t.ink)
                         .w_full()
                         .on_edit(|st: &mut AppState| &mut st.db_search)
@@ -312,7 +324,7 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
                 .hover(t.hover)
                 .cursor(Cursor::Pointer)
                 .on_press(|st: &mut AppState| st.db_add_prop_open = !st.db_add_prop_open)
-                .child(text("+ 属性").font(ui_ty::MICRO).color(t.ink_secondary)),
+                .child(text(s.locale.t("+ 属性", "+ Property")).font(ui_ty::MICRO).color(t.ink_secondary)),
         )
         .child(
             el().key("db-new-row-btn")
@@ -324,7 +336,7 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
                 .hover(t.blue_hover)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| st.create_db_row_in_group(&db_new, None))
-                .child(text("+ 新建").font(ui_ty::MICRO).color(t.ink_inverse)),
+                .child(text(s.locale.t("+ 新建", "+ New")).font(ui_ty::MICRO).color(t.ink_inverse)),
         );
 
     if m.is_mobile() {
@@ -415,6 +427,7 @@ fn add_property_bar(s: &AppState, t: &NotionTheme) -> El {
 fn render_table_view(
     db_id: &Id,
     qr: &DatabaseQueryResult,
+    locale: Locale,
     t: &NotionTheme,
     m: &LayoutMetrics,
     compact: bool,
@@ -470,11 +483,11 @@ fn render_table_view(
                     .fill(t.ai_soft)
                     .hover(t.ai_badge_bg)
                     .cursor(Cursor::Pointer)
-                    .help("✦ AI 自动填充本列空缺单元格")
+                    .help(locale.t("✦ AI 自动填充本列空缺单元格", "✦ AI autofill empty cells in this column"))
                     .on_press(move |st: &mut AppState| {
                         st.trigger_ai_autofill_column(&db_ai, &pid_ai);
                     })
-                    .child(text("✦ 填充").font(ui_ty::MICRO).color(t.ai_accent)),
+                    .child(text(locale.t("✦ 填充", "✦ Fill")).font(ui_ty::MICRO).color(t.ai_accent)),
             );
         }
         head = head.child(cell);
@@ -491,7 +504,7 @@ fn render_table_view(
     if qr.rows.is_empty() {
         table = table.child(
             el().w_full().py(24.0).center().child(
-                text("暂无匹配记录，点击上方「+ 新建」添加条目")
+                text(locale.t("暂无匹配记录，点击上方「+ 新建」添加条目", "No matching rows. Click + New above to add one."))
                     .font(ui_ty::CAPTION)
                     .color(t.ink_muted),
             ),
@@ -507,7 +520,7 @@ fn render_table_view(
                 .hover(t.hover);
 
             for (c_idx, prop) in visible_props.iter().enumerate() {
-                let cell = render_table_cell(db_id, r, prop, c_idx == 0, t);
+                let cell = render_table_cell(db_id, r, prop, c_idx == 0, locale, t);
                 tr = tr.child(
                     el().grow(if c_idx == 0 { 2.0 } else { 1.1 })
                         .shrink()
@@ -527,6 +540,10 @@ fn render_table_view(
     }
 
     let db_add = db_id.clone();
+    let count_lbl = match locale {
+        Locale::ZhCn => format!("共 {} 条", qr.rows.len()),
+        Locale::EnUs => format!("{} rows", qr.rows.len()),
+    };
     table.child(
         row()
             .key(format!("db-table-footer-{}", db_id))
@@ -538,13 +555,13 @@ fn render_table_view(
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut AppState| st.create_db_row_in_group(&db_add, None))
             .child(
-                text("+ 新建行")
+                text(locale.t("+ 新建行", "+ New row"))
                     .font(ui_ty::CAPTION)
                     .color(t.ink_muted)
                     .grow(1.0),
             )
             .child(
-                text(format!("共 {} 条", qr.rows.len()))
+                text(count_lbl)
                     .font(ui_ty::MICRO)
                     .color(t.ink_muted),
             ),
@@ -556,6 +573,7 @@ fn render_table_cell(
     r: &ComputedRow,
     prop: &DbProperty,
     is_title: bool,
+    locale: Locale,
     t: &NotionTheme,
 ) -> El {
     let val = r.values.get(&prop.id).unwrap_or(&PropertyValue::Empty);
@@ -565,7 +583,7 @@ fn render_table_cell(
 
     if is_title || prop.prop_type == PropertyType::Title {
         let title = if r.page.title.is_empty() {
-            "无标题"
+            locale.t("无标题", "Untitled")
         } else {
             r.page.title.as_str()
         };
@@ -1118,11 +1136,11 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .child(
             text(if m.is_mobile() {
-                "条目详情"
+                s.locale.t("条目详情", "Item Details")
             } else if is_center {
-                "居中预览 · Center Peek"
+                s.locale.t("居中预览 · Center Peek", "Center Peek")
             } else {
-                "侧边预览 · Side Peek"
+                s.locale.t("侧边预览 · Side Peek", "Side Peek")
             })
             .font(ui_ty::MICRO)
             .color(t.ink_muted)
@@ -1147,7 +1165,11 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
                     }
                 })
                 .child(
-                    text(if is_center { "靠右预览" } else { "居中预览" })
+                    text(if is_center {
+                        s.locale.t("靠右预览", "Side Peek")
+                    } else {
+                        s.locale.t("居中预览", "Center Peek")
+                    })
                         .font(ui_ty::MICRO)
                         .color(t.ink_secondary),
                 ),
@@ -1167,7 +1189,7 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
                     st.close_row_peek();
                     st.select_page(&open_full_id);
                 })
-                .child(text("⤢ 全屏").font(ui_ty::MICRO).color(t.ink_secondary)),
+                .child(text(s.locale.t("⤢ 全屏", "⤢ Full Page")).font(ui_ty::MICRO).color(t.ink_secondary)),
         )
         .child(
             el().key("peek-delete")
@@ -1178,7 +1200,7 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
                 .hover(t.danger_soft)
                 .cursor(Cursor::Pointer)
                 .on_press(|st: &mut AppState| st.delete_peek_row())
-                .child(text("删除").font(ui_ty::MICRO).color(t.danger)),
+                .child(text(s.locale.t("删除", "Delete")).font(ui_ty::MICRO).color(t.danger)),
         )
         .child(
             el().key("peek-close")
@@ -1194,7 +1216,7 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
     let mut prop_rows = col().w_full().gap(6.0);
     for prop in props.iter().filter(|p| p.prop_type != PropertyType::Title) {
         let val = row_vals.get(&prop.id).unwrap_or(&PropertyValue::Empty);
-        prop_rows = prop_rows.child(peek_property_row(peek, prop, val, t));
+        prop_rows = prop_rows.child(peek_property_row(peek, prop, val, s.locale, t));
     }
 
     let mut block_list = col().w_full().gap(6.0);
@@ -1204,8 +1226,8 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
             block_list = block_list.child(
                 text_input(edit, ui_ty::SIDEBAR_ITEM)
                     .key(format!("peek-blk-{}", b.id))
-                    .label("条目正文")
-                    .placeholder("记录详细内容、会议记录或执行笔记...", t.ink_placeholder)
+                    .label(s.locale.t("条目正文", "Item content"))
+                    .placeholder(s.locale.t("记录详细内容、会议记录或执行笔记...", "Add notes, details, or action items..."), t.ink_placeholder)
                     .color(t.ink)
                     .w_full()
                     .py(4.0)
@@ -1233,8 +1255,8 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
         .child(
             text_input(&peek.title_edit, ui_ty::AI_HERO)
                 .key("peek-title-input")
-                .label("条目标题")
-                .placeholder("无标题条目", t.ink_placeholder)
+                .label(s.locale.t("条目标题", "Item title"))
+                .placeholder(s.locale.t("无标题条目", "Untitled"), t.ink_placeholder)
                 .color(t.ink)
                 .w_full()
                 .on_edit_opt(|st: &mut AppState| st.row_peek.as_mut().map(|p| &mut p.title_edit))
@@ -1242,7 +1264,7 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
         )
         .child(prop_rows)
         .child(el().w_full().h(1.0).fill(t.divider))
-        .child(text("页面正文").font(ui_ty::MICRO).color(t.ink_muted))
+        .child(text(s.locale.t("页面正文", "Page Content")).font(ui_ty::MICRO).color(t.ink_muted))
         .child(block_list);
 
     let panel = col()
@@ -1310,6 +1332,7 @@ fn peek_property_row(
     peek: &RowPeekState,
     prop: &DbProperty,
     val: &PropertyValue,
+    locale: Locale,
     t: &NotionTheme,
 ) -> El {
     let db_c = peek.database_id.clone();
@@ -1401,7 +1424,7 @@ fn peek_property_row(
                         text_input(edit, ui_ty::CAPTION)
                             .key(format!("pk-ed-{}", prop.id))
                             .label(prop.name.as_str())
-                            .placeholder("空", t.ink_placeholder)
+                            .placeholder(locale.t("空", "Empty"), t.ink_placeholder)
                             .color(t.ink)
                             .w_full()
                             .on_edit_opt(move |st: &mut AppState| {
@@ -1452,7 +1475,7 @@ fn peek_property_row(
                 .on_press(move |st: &mut AppState| {
                     st.trigger_ai_autofill_cell(&db_ai, &rid_ai, &pid_ai);
                 })
-                .child(text("✦ 填充").font(ui_ty::MICRO).color(t.ai_accent)),
+                .child(text(locale.t("✦ 填充", "✦ Fill")).font(ui_ty::MICRO).color(t.ai_accent)),
         );
     }
 

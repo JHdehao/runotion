@@ -31,6 +31,12 @@ https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
 | :---: | :---: |
 | ![Desktop Dark](docs/screenshots/desktop-dark-ai.png) | ![Desktop Light](docs/screenshots/desktop-light.png) |
 
+### 数据库编辑与代码库渲染
+
+| 结构化数据库（表格视图 + 侧边属性编辑） | 代码库与架构文档（深炭代码块渲染） |
+| :---: | :---: |
+| ![Database Editor](docs/screenshots/desktop-db-table.png) | ![Codebase Docs](docs/screenshots/desktop-code.png) |
+
 ### 移动端（iOS 原生风格布局）
 
 | 一级工作区主页 | 页面阅读态 |
