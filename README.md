@@ -19,7 +19,7 @@ Runotion is a fast, zero-Electron personal workspace built with Rust and the GPU
 
 ## Launch Film
 
-https://github.com/user-attachments/assets/de8085b7-e7a1-413e-9cd3-2556d1eea849
+https://github.com/user-attachments/assets/277a5590-5dc3-4993-8fd9-7f13624c27c3
 
 <sub>36s Director's Cut · 1080p60 with soundtrack · <a href="https://jhdehao.github.io/runotion/">Watch with 7-chapter timeline on Website</a> · <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-launch-1080p.mp4">Direct MP4 download (11 MB)</a></sub>
 
