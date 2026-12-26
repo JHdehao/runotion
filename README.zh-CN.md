@@ -19,9 +19,9 @@ Runotion 是一款零 Electron、基于纯 Rust 与 GPU 渲染框架 [Rune](http
 
 ## 产品宣传片
 
-https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
+https://github.com/user-attachments/assets/de8085b7-e7a1-413e-9cd3-2556d1eea849
 
-<sub>1080p60 带配乐完整版 · <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">直接下载 MP4（4.7 MB）</a></sub>
+<sub>36 秒导演精修版 · 1080p60 带配乐 · <a href="https://jhdehao.github.io/runotion/?lang=zh">前往宣传页体验 7 幕章节跳转</a> · <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-launch-1080p.mp4">直接下载 MP4（11 MB）</a></sub>
 
 ## 界面预览
 
@@ -58,6 +58,7 @@ https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
   - 全库检索溯源（Citations）、内联 AI Diff 预览，以及支持 **`⌘Z` / `Ctrl+Z` 单步原子撤销**的 Agentic 自主改写。
 - **内置本地 MCP 端口**：默认监听 `http://127.0.0.1:8789/mcp`（JSON-RPC 2.0），可直接接入 Claude Code、Cursor 等外部 Agent 读写你的本地知识库。
 - **自托管多端增量同步**：附带轻量同步服务端 `runotion-syncd`，支持局域网或 Tailscale 下基于 HLC 的多端冲突收敛。
+- **全 5 大平台原生构建**：同一份纯 Rust 代码直出 **macOS / Linux / Windows / iOS / Android** 原生包；移动端配备现代**悬浮玻璃双岛导航（Floating Glass Dock）**与纸白/夜间深炭双皮肤（支持手机端数据库与代码块文档渲染）。
 
 ## 仓库架构
 

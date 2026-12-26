@@ -19,9 +19,9 @@ Runotion is a fast, zero-Electron personal workspace built with Rust and the GPU
 
 ## Launch Film
 
-https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
+https://github.com/user-attachments/assets/de8085b7-e7a1-413e-9cd3-2556d1eea849
 
-<sub>1080p60 with soundtrack · <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">Direct MP4 download (4.7 MB)</a></sub>
+<sub>36s Director's Cut · 1080p60 with soundtrack · <a href="https://jhdehao.github.io/runotion/">Watch with 7-chapter timeline on Website</a> · <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-launch-1080p.mp4">Direct MP4 download (11 MB)</a></sub>
 
 ## Screenshots
 
@@ -58,7 +58,7 @@ https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
   - FTS5 + hybrid retrieval with inline citations, Inline AI diff preview, and **agentic page editing wrapped in a single `⌘Z` / `Ctrl+Z` undoable transaction**.
 - **Built-in Local MCP Server**: Exposes `http://127.0.0.1:8789/mcp` (JSON-RPC 2.0) so external AI coding agents (Claude Code, Cursor, etc.) can search, read, create, and update your local Runotion workspace.
 - **Self-Hosted Multi-Device Sync**: Lightweight `runotion-syncd` daemon with HLC conflict resolution over LAN or Tailscale.
-- **Desktop & iOS Ready**: Responsive desktop three-pane shell and iOS native bottom-tab + Bottom Sheet shell, including Linux-to-iOS cross-compilation scripts.
+- **All 5 Native Platforms**: Prebuilt binaries for **macOS, Linux, Windows, iOS, and Android** from one Rust codebase — featuring a responsive three-pane desktop shell and a native mobile **Floating Dual-Island Glass Dock** with Paper Light & Deep Charcoal Dark skins (including mobile databases & codebase docs).
 
 ## Workspace Architecture
 
@@ -148,7 +148,7 @@ bash scripts/gate.sh
 
 ## Roadmap
 
-- [ ] Prebuilt installers for Linux, macOS, and Windows via GitHub Releases
+- [x] Prebuilt native binaries for macOS, Linux, Windows, iOS, and Android via GitHub Releases (`v0.1.1`)
 - [ ] System keychain integration for API keys
 - [ ] Image block insertion & drag-to-reorder blocks
 - [ ] Full workspace Markdown folder export
