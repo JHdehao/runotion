@@ -6,6 +6,9 @@ use runotion_app::build_app_spec;
 use std::sync::Arc;
 
 fn main() {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let _ = rune::set_app_icon(include_bytes!("../assets/AppIcon-1024.png").as_slice());
+
     let app = App::new(build_app_spec());
     let handle = app.handle();
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

@@ -11,16 +11,20 @@ cargo build --release -p runotion-app --bin runotion-app -p runotion-sync --bin 
 TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
-ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
-mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+ICON_PNG_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
+ICON_SVG_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_PNG_DIR" "$ICON_SVG_DIR"
 
 echo "==> [2/3] 安装二进制到 $BIN_DIR"
 cp "$TARGET_DIR/release/runotion-app" "$BIN_DIR/runotion"
 cp "$TARGET_DIR/release/runotion-syncd" "$BIN_DIR/runotion-syncd"
 chmod +x "$BIN_DIR/runotion" "$BIN_DIR/runotion-syncd"
 
-echo "==> [3/3] 写入 SVG 图标与 .desktop 启动器"
-cat >"$ICON_DIR/runotion.svg" <<'SVG'
+echo "==> [3/3] 写入应用图标与 .desktop 启动器"
+if [[ -f "$ROOT/crates/runotion-app/assets/AppIcon-1024.png" ]]; then
+  cp "$ROOT/crates/runotion-app/assets/AppIcon-1024.png" "$ICON_PNG_DIR/runotion.png"
+fi
+cat >"$ICON_SVG_DIR/runotion.svg" <<'SVG'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <rect width="128" height="128" rx="28" fill="#1F1F1F"/>
   <rect x="26" y="20" width="76" height="88" rx="14" fill="#F7F7F5"/>
@@ -33,12 +37,15 @@ cat >"$APP_DIR/runotion.desktop" <<DESKTOP
 Type=Application
 Name=Runotion
 GenericName=Local-First AI Workspace
-Comment=1:1 Notion 质感 + 内置 AI + 纯 Rust 离线优先个人知识工作台
+Comment=Local-first, AI-native, Notion-style workspace built in pure Rust
 Exec=${BIN_DIR}/runotion
-Icon=runotion
+Icon=${ICON_PNG_DIR}/runotion.png
 Terminal=false
 Categories=Office;Utility;
 StartupWMClass=Runotion
 DESKTOP
+
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 
 echo "PASS: Linux 桌面集成完成（可从应用启动器搜索 Runotion 或终端执行 runotion / runotion-syncd）"
