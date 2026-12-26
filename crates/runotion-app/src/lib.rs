@@ -76,9 +76,165 @@ pub fn default_db_path() -> PathBuf {
     target
 }
 
+/// 将内存演示工作区切换为纯英文演示内容（供英文 README 截图与英文产品宣传视频）
+fn seed_english_demo(st: &mut AppState) {
+    use runotion_core::{BlockKind, RichText, Store, UpdatePagePatch};
+
+    st.set_locale(crate::i18n::Locale::EnUs);
+    let page_ids: Vec<runotion_core::Id> = st.pages.iter().map(|p| p.id.clone()).collect();
+    let en_titles = [
+        "Welcome to Runotion",
+        "Product Roadmap & Goals",
+        "Reading & Research Notes",
+    ];
+    for (idx, pid) in page_ids.iter().enumerate() {
+        if let Some(title) = en_titles.get(idx) {
+            let _ = st.store.update_page(
+                pid,
+                UpdatePagePatch {
+                    title: Some((*title).to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    if let Some(first_pid) = page_ids.first() {
+        let old_blocks = st.store.list_blocks(first_pid).unwrap_or_default();
+        for b in old_blocks {
+            let _ = st.store.delete_block(&b.id);
+        }
+        let samples = [
+            (BlockKind::Heading { level: 1 }, "Welcome to Runotion"),
+            (
+                BlockKind::Callout {
+                    icon: "✨".to_string(),
+                    color: "blue".to_string(),
+                },
+                "Runotion is a local-first, AI-native workspace written in pure Rust. Every page, block, and database lives in local SQLite with instant FTS5 search and optional incremental sync.",
+            ),
+            (
+                BlockKind::Paragraph,
+                "Start typing with Markdown shortcuts: Tab to indent lists, Enter to split blocks, Ctrl/Cmd + K for instant full-text search.",
+            ),
+            (
+                BlockKind::Todo { checked: true },
+                "Explore this welcome page and try / slash commands",
+            ),
+            (
+                BlockKind::Todo { checked: false },
+                "Write down today's most important milestone",
+            ),
+            (BlockKind::Quote, "Focus on what matters most."),
+            (
+                BlockKind::Code {
+                    language: "rust".to_string(),
+                },
+                "let store = SqliteStore::open_in_memory(\"my-device\")?;",
+            ),
+            (
+                BlockKind::Paragraph,
+                "Click the star in the top-right corner to favorite important pages. Everything saves automatically offline.",
+            ),
+        ];
+        let mut last_bid: Option<runotion_core::Id> = None;
+        for (kind, txt) in samples {
+            if let Ok(created) = st.store.create_block(
+                first_pid,
+                None,
+                last_bid.as_ref(),
+                kind,
+                RichText::from_plain(txt),
+            ) {
+                last_bid = Some(created.id);
+            }
+        }
+        st.reload_sidebar();
+        st.load_page_view(first_pid);
+    }
+    st.ai_messages = vec![crate::state::AiChatMessage {
+        role: "assistant",
+        text: "Hello, I'm Runotion AI. I can summarize pages, rewrite paragraphs, search your entire workspace, or structure new documents with ⌘Z atomic undo.".to_string(),
+        tool_steps: Vec::new(),
+        tools_expanded: false,
+        citation_page_ids: Vec::new(),
+        streaming: false,
+    }];
+}
+
 /// 根据 `RUNOTION_SCENE` 构建对应预设场景状态（供 `--snap` 多场景视觉自审）
 pub fn initial_state_from_env() -> AppState {
     match std::env::var("RUNOTION_SCENE").ok().as_deref() {
+        Some("en-desktop-light") => {
+            let mut st = AppState::new_in_memory();
+            seed_english_demo(&mut st);
+            st
+        }
+        Some("en-desktop-dark") => {
+            let mut st = AppState::new_in_memory();
+            seed_english_demo(&mut st);
+            st.theme_mode = ThemeMode::Dark;
+            st.ai_mode = AiPanelMode::SidePanel;
+            st.ai_messages.push(crate::state::AiChatMessage {
+                role: "user",
+                text: "Summarize this workspace".to_string(),
+                tool_steps: Vec::new(),
+                tools_expanded: false,
+                citation_page_ids: Vec::new(),
+                streaming: false,
+            });
+            st.ai_messages.push(crate::state::AiChatMessage {
+                role: "assistant",
+                text: "Key takeaways from your workspace:\n\n1. Local-first SQLite WAL + FTS5 storage with zero cloud lock-in;\n2. Native streaming AI agent with citations and single-step ⌘Z undo.".to_string(),
+                tool_steps: Vec::new(),
+                tools_expanded: false,
+                citation_page_ids: vec![
+                    (st.pages[0].id.clone(), "Welcome to Runotion".to_string()),
+                    (st.pages[1].id.clone(), "Product Roadmap & Goals".to_string()),
+                ],
+                streaming: false,
+            });
+            st.ai.route_label = "Local LLM".to_string();
+            st
+        }
+        Some("en-mobile-home") => {
+            let mut st = AppState::new_in_memory();
+            seed_english_demo(&mut st);
+            st.nav_view = NavView::Home;
+            st
+        }
+        Some("en-mobile-page") => {
+            let mut st = AppState::new_in_memory();
+            seed_english_demo(&mut st);
+            st.nav_view = NavView::Page;
+            st
+        }
+        Some("en-desktop-ai-home") => {
+            let mut st = AppState::new_in_memory();
+            seed_english_demo(&mut st);
+            st.theme_mode = ThemeMode::Dark;
+            st.nav_view = NavView::AiHome;
+            st.ai.route_label = "Local LLM".to_string();
+            st.ai_messages.push(crate::state::AiChatMessage {
+                role: "user",
+                text: "Find architecture notes and draft Q1 priorities".to_string(),
+                tool_steps: Vec::new(),
+                tools_expanded: false,
+                citation_page_ids: Vec::new(),
+                streaming: false,
+            });
+            st.ai_messages.push(crate::state::AiChatMessage {
+                role: "assistant",
+                text: "I searched your local SQLite FTS5 index and drafted 3 Q1 milestones:\n\n1. **Pure Rust GPU UI**: Zero Electron, instant startup, unified 24×24 SVG icons;\n2. **Local AI + MCP**: Stream from Ollama/vLLM/OpenAI/Claude & expose `:8789/mcp`;\n3. **Multi-Device Sync**: Self-hosted HLC sync across Desktop & iOS.".to_string(),
+                tool_steps: vec!["search_workspace(\"architecture\") -> 3 hits".to_string()],
+                tools_expanded: true,
+                citation_page_ids: vec![
+                    (st.pages[0].id.clone(), "Welcome to Runotion".to_string()),
+                    (st.pages[1].id.clone(), "Product Roadmap & Goals".to_string()),
+                ],
+                streaming: false,
+            });
+            st
+        }
         Some("desktop-light") => AppState::new_in_memory(),
         Some("desktop-ai") => {
             let mut st = AppState::new_in_memory();

@@ -23,13 +23,13 @@ Runotion is a fast, zero-Electron personal workspace built with Rust and the GPU
 
 | Dark Workspace + Embedded AI | Light Workspace |
 | :---: | :---: |
-| ![Desktop Dark](docs/screenshots/desktop-dark-ai.png) | ![Desktop Light](docs/screenshots/desktop-light.png) |
+| ![Desktop Dark](docs/screenshots/en/desktop-dark-ai.png) | ![Desktop Light](docs/screenshots/en/desktop-light.png) |
 
 ### Mobile (iOS Native-Style Workspace)
 
 | Workspace Home | Page Reader |
 | :---: | :---: |
-| <img src="docs/screenshots/mobile-home.png" width="320" alt="Mobile Home" /> | <img src="docs/screenshots/mobile-page.png" width="320" alt="Mobile Page" /> |
+| <img src="docs/screenshots/en/mobile-home.png" width="320" alt="Mobile Home" /> | <img src="docs/screenshots/en/mobile-page.png" width="320" alt="Mobile Page" /> |
 
 ## Features
 
@@ -131,6 +131,10 @@ bash scripts/gate.sh
 - [ ] Image block insertion & drag-to-reorder blocks
 - [ ] Full workspace Markdown folder export
 - [ ] Native iOS document picker & App Store release
+
+## Disclaimer
+
+Runotion is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Notion Labs, Inc. "Notion" is a registered trademark of Notion Labs, Inc.
 
 ## License
 
