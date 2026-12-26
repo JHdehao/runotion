@@ -219,7 +219,7 @@ pub fn initial_state_from_env() -> AppState {
             st.nav_view = NavView::Page;
             st
         }
-        Some("en-desktop-db-table") => {
+        Some(scene @ ("en-desktop-db-table" | "en-mobile-dark-db")) => {
             use runotion_core::{
                 AiAutofillConfig, BlockKind, CreatePageInput, DbProperty, DbView, DbViewConfig,
                 DbViewType, Id, PageKind, PageStyle, PropertyConfig, PropertyType, PropertyValue,
@@ -228,6 +228,10 @@ pub fn initial_state_from_env() -> AppState {
 
             let mut st = AppState::new_in_memory();
             seed_english_demo(&mut st);
+            let is_mob_dark = scene == "en-mobile-dark-db";
+            if is_mob_dark {
+                st.theme_mode = ThemeMode::Dark;
+            }
 
             if let Ok(db) = st.store.create_page(CreatePageInput {
                 parent_id: None,
@@ -417,9 +421,25 @@ pub fn initial_state_from_env() -> AppState {
 
                 st.reload_sidebar();
                 st.select_page(&db.id);
-                if let Some(rid) = first_row_id {
+                if !is_mob_dark
+                    && let Some(rid) = first_row_id
+                {
                     st.open_row_peek(&db.id, &rid);
                 }
+            }
+            st
+        }
+        Some("mobile-dark-db") => {
+            let mut st = AppState::new_in_memory();
+            st.theme_mode = ThemeMode::Dark;
+            st.apply_template("projects_tasks");
+            if let Some(tbl) = st
+                .db_views
+                .iter()
+                .find(|v| v.view_type == runotion_core::DbViewType::Table)
+                .map(|v| v.id.clone())
+            {
+                st.select_db_view(&tbl);
             }
             st
         }

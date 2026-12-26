@@ -37,11 +37,11 @@ https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
 | :---: | :---: |
 | ![Database Editor](docs/screenshots/desktop-db-table.png) | ![Codebase Docs](docs/screenshots/desktop-code.png) |
 
-### 移动端（iOS 原生风格布局）
+### 移动端（iOS / Android 原生 · 纸白与夜间双皮肤）
 
-| 一级工作区主页 | 页面阅读态 |
-| :---: | :---: |
-| <img src="docs/screenshots/mobile-home.png" width="320" alt="Mobile Home" /> | <img src="docs/screenshots/mobile-page.png" width="320" alt="Mobile Page" /> |
+| 工作区主页 | 页面阅读态 | 数据库视图（夜间） | 代码库文档（夜间） |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/mobile-home.png" width="210" alt="Mobile Home" /> | <img src="docs/screenshots/mobile-page.png" width="210" alt="Mobile Page" /> | <img src="docs/screenshots/mobile-dark-db.png" width="210" alt="Mobile Dark Database" /> | <img src="docs/screenshots/mobile-dark-code.png" width="210" alt="Mobile Dark Codebase" /> |
 
 ## 核心特性
 

@@ -37,11 +37,11 @@ https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
 | :---: | :---: |
 | ![Database Editor](docs/screenshots/en/desktop-db-table.png) | ![Codebase Docs](docs/screenshots/en/desktop-code.png) |
 
-### Mobile (iOS Native-Style Workspace)
+### Mobile (iOS & Android Native — Light & Dark Skins)
 
-| Workspace Home | Page Reader |
-| :---: | :---: |
-| <img src="docs/screenshots/en/mobile-home.png" width="320" alt="Mobile Home" /> | <img src="docs/screenshots/en/mobile-page.png" width="320" alt="Mobile Page" /> |
+| Workspace Home | Page Reader | Database (Dark) | Codebase Docs (Dark) |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/en/mobile-home.png" width="210" alt="Mobile Home" /> | <img src="docs/screenshots/en/mobile-page.png" width="210" alt="Mobile Page" /> | <img src="docs/screenshots/en/mobile-dark-db.png" width="210" alt="Mobile Dark Database" /> | <img src="docs/screenshots/en/mobile-dark-code.png" width="210" alt="Mobile Dark Codebase" /> |
 
 ## Features
 

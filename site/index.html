@@ -803,30 +803,28 @@
     }
     .copy-pill:hover { background: rgba(255, 255, 255, 0.18); }
 
-    /* ── Mobile Showcase + Live Interactive Floating Glass Dock ──────────── */
-    .mobile-grid {
-      display: grid;
-      grid-template-columns: 1.15fr 0.85fr;
-      gap: 18px;
+    /* ── Mobile Showcase: 4-Phone Full-Width Gallery + Interactive Dock & Sync ── */
+    .phones-gallery {
+      padding: 36px 28px 30px;
+      margin-bottom: 18px;
     }
-    .phones-stage {
-      padding: 36px 24px 28px;
+    .phones-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 24px;
+      align-items: start;
+    }
+    .phone-item {
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 24px;
-    }
-    .phones-pair {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 24px;
-      width: 100%;
+      gap: 14px;
+      text-align: center;
     }
     .iphone {
-      width: 222px;
-      max-width: 46%;
-      padding: 8px;
+      width: 100%;
+      max-width: 242px;
+      padding: 7px;
       border-radius: 36px;
       background: linear-gradient(145deg, #2d2d34, #141418);
       border: 1.5px solid rgba(255, 255, 255, 0.16);
@@ -837,40 +835,79 @@
     .iphone:hover { transform: translateY(-6px); }
     .iphone-island {
       position: absolute;
-      top: 14px;
+      top: 13px;
       left: 50%;
       transform: translateX(-50%);
-      width: 62px;
-      height: 15px;
+      width: 58px;
+      height: 14px;
       border-radius: 999px;
-      background: #0c0c0f;
+      background: #0a0a0d;
       z-index: 3;
     }
     .iphone-screen {
-      border-radius: 28px;
+      border-radius: 29px;
       overflow: hidden;
-      background: #fff;
+      background: #ffffff;
       padding-top: 22px;
     }
+    .iphone-screen.dark-scr {
+      background: #191919;
+    }
     .iphone-screen img { width: 100%; cursor: zoom-in; }
+    .phone-meta strong { display: block; font-size: 14px; font-weight: 600; color: var(--fg); }
+    .phone-meta span { font-size: 12.5px; color: var(--muted); }
 
+    .mobile-lower {
+      display: grid;
+      grid-template-columns: 0.95fr 1.05fr;
+      gap: 18px;
+    }
     /* Interactive Demo of the New iOS Floating Glass Dock */
     .dock-demo-box {
+      padding: 30px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 20px;
+    }
+    .dock-stage-preview {
       width: 100%;
-      max-width: 440px;
-      padding: 16px 18px;
+      padding: 28px 18px;
       border-radius: 16px;
-      background: var(--bg-elev);
+      background: #f6f6f3;
       border: 1px solid var(--border);
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 12px;
+      gap: 14px;
+      transition: background 0.25s var(--ease);
     }
-    .dock-demo-hint {
-      font-family: var(--mono);
-      font-size: 11.5px;
+    .dock-stage-preview.sim-dark {
+      background: #191919;
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+    .dock-skin-toggle {
+      display: inline-flex;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .dock-skin-toggle button {
+      height: 26px;
+      padding: 0 11px;
+      border-radius: 999px;
+      font-size: 12px;
       color: var(--muted);
+      transition: background 0.15s, color 0.15s;
+    }
+    .dock-skin-toggle button.active {
+      background: var(--surface);
+      color: var(--fg);
+      font-weight: 500;
+      box-shadow: var(--shadow-sm);
     }
     .sim-dock-row {
       display: flex;
@@ -881,12 +918,18 @@
       height: 50px;
       padding: 4px;
       border-radius: 999px;
-      background: var(--surface);
-      border: 1px solid var(--border-strong);
-      box-shadow: var(--shadow-sm);
+      background: rgba(255, 255, 255, 0.96);
+      border: 1px solid rgba(20, 20, 22, 0.10);
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.12);
       display: inline-flex;
       align-items: center;
       gap: 4px;
+      transition: background 0.25s, border-color 0.25s;
+    }
+    .dock-stage-preview.sim-dark .sim-capsule {
+      background: rgba(37, 37, 37, 0.94);
+      border-color: rgba(255, 255, 255, 0.15);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
     }
     .sim-tab {
       height: 40px;
@@ -895,37 +938,49 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      color: var(--muted);
+      color: #787774;
       font-size: 13px;
       font-weight: 500;
       transition: all 0.24s var(--ease);
     }
+    .dock-stage-preview.sim-dark .sim-tab { color: #9a9a94; }
     .sim-tab .lbl { display: none; }
     .sim-tab.active {
-      background: var(--surface-2);
-      color: var(--fg);
+      background: rgba(55, 53, 47, 0.09);
+      color: #262522;
       padding: 0 16px;
+    }
+    .dock-stage-preview.sim-dark .sim-tab.active {
+      background: rgba(255, 255, 255, 0.11);
+      color: #f4f4f6;
     }
     .sim-tab.active .lbl { display: inline; }
     .sim-orb {
       width: 50px;
       height: 50px;
       border-radius: 50%;
-      background: var(--accent);
-      color: var(--accent-fg);
+      background: #242629;
+      color: #ffffff;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      box-shadow: var(--shadow-sm);
-      transition: transform 0.16s var(--ease);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.18);
+      transition: transform 0.16s var(--ease), background 0.25s, color 0.25s;
+    }
+    .dock-stage-preview.sim-dark .sim-orb {
+      background: #f2f2f0;
+      color: #161618;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
     }
     .sim-orb:hover { transform: scale(1.06); }
     .sim-orb:active { transform: scale(0.93); }
     .sim-status {
       font-size: 12.5px;
-      color: var(--fg-2);
+      color: #5f5e5b;
       min-height: 20px;
+      text-align: center;
     }
+    .dock-stage-preview.sim-dark .sim-status { color: #a8a8b2; }
 
     .sync-card {
       padding: 30px;
@@ -1117,7 +1172,8 @@
       .telemetry { grid-template-columns: repeat(2, 1fr); }
       .metric:nth-child(2) { border-right: none; }
       .metric:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
-      .sec-head, .dual-grid, .mcp-grid, .mobile-grid, .bento { grid-template-columns: 1fr; }
+      .sec-head, .dual-grid, .mcp-grid, .mobile-lower, .bento { grid-template-columns: 1fr; }
+      .phones-row { grid-template-columns: repeat(2, 1fr); gap: 18px; }
       .chapters { display: none; }
       .dl-row, .dl-head { flex-direction: column; align-items: flex-start; }
     }
@@ -1400,26 +1456,80 @@
           </p>
         </div>
 
-        <div class="mobile-grid">
-          <div class="spot-card phones-stage">
-            <div class="phones-pair">
+        <!-- Full-Width 4-Phone Native Showcase (Paper Light + Deep Charcoal Database & Code) -->
+        <div class="spot-card phones-gallery">
+          <div class="phones-row">
+            <div class="phone-item">
               <div class="iphone">
                 <div class="iphone-island"></div>
                 <div class="iphone-screen">
                   <img data-shot="mobile-home.png" src="screenshots/en/mobile-home.png" alt="Runotion iOS workspace home with floating glass dock" />
                 </div>
               </div>
+              <div class="phone-meta">
+                <strong data-i18n="ph1_t">Workspace Home</strong>
+                <span data-i18n="ph1_s">Paper Light · Floating Dock</span>
+              </div>
+            </div>
+
+            <div class="phone-item">
               <div class="iphone">
                 <div class="iphone-island"></div>
                 <div class="iphone-screen">
                   <img data-shot="mobile-page.png" src="screenshots/en/mobile-page.png" alt="Runotion iOS page reader" />
                 </div>
               </div>
+              <div class="phone-meta">
+                <strong data-i18n="ph2_t">Page Reader</strong>
+                <span data-i18n="ph2_s">Paper Light · Zero WebView</span>
+              </div>
             </div>
 
-            <!-- Interactive Floating Glass Dock Simulator -->
-            <div class="dock-demo-box">
-              <span class="dock-demo-hint" data-i18n="dock_hint">TRY THE NEW iOS FLOATING GLASS DOCK</span>
+            <div class="phone-item">
+              <div class="iphone">
+                <div class="iphone-island"></div>
+                <div class="iphone-screen dark-scr">
+                  <img data-shot="mobile-dark-db.png" src="screenshots/en/mobile-dark-db.png" alt="Runotion mobile dark mode structured database view" />
+                </div>
+              </div>
+              <div class="phone-meta">
+                <strong data-i18n="ph3_t">Database · Dark</strong>
+                <span data-i18n="ph3_s">5 Views · Status &amp; Priority Pills</span>
+              </div>
+            </div>
+
+            <div class="phone-item">
+              <div class="iphone">
+                <div class="iphone-island"></div>
+                <div class="iphone-screen dark-scr">
+                  <img data-shot="mobile-dark-code.png" src="screenshots/en/mobile-dark-code.png" alt="Runotion mobile dark mode codebase and code block rendering" />
+                </div>
+              </div>
+              <div class="phone-meta">
+                <strong data-i18n="ph4_t">Codebase · Dark</strong>
+                <span data-i18n="ph4_s">Rust &amp; JSON Code Blocks · Callouts</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="mobile-lower">
+          <!-- Interactive Floating Glass Dock Simulator (Light & Dark Skin) -->
+          <div class="spot-card dock-demo-box">
+            <div style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+              <div>
+                <div class="kicker" style="margin-bottom:6px;" data-i18n="dock_kicker">Interactive Component</div>
+                <h3 style="font-size:21px;font-weight:600;letter-spacing:-0.02em;" data-i18n="dock_title">Floating Glass Dock</h3>
+              </div>
+              <div class="dock-skin-toggle" id="dockSkinToggle">
+                <button class="active" data-skin="dark" data-i18n="dk_dark">Dark</button>
+                <button data-skin="light" data-i18n="dk_light">Light</button>
+              </div>
+            </div>
+            <p class="lead" style="font-size:14px;" data-i18n="dock_desc">
+              Tap the capsule tabs or detached compose orb to feel how the active pill expands while keeping secondary navigation quiet and effortless to reach one-handed.
+            </p>
+            <div class="dock-stage-preview sim-dark" id="dockStagePreview">
               <div class="sim-dock-row">
                 <div class="sim-capsule" id="simDock">
                   <button class="sim-tab active" data-dock="home" aria-label="Home" title="Home">
@@ -1435,7 +1545,7 @@
                     <span class="lbl">AI</span>
                   </button>
                 </div>
-                <button class="sim-orb" id="simOrb" aria-label="New page">
+                <button class="sim-orb" id="simOrb" aria-label="New page" title="New page">
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                 </button>
               </div>
@@ -1673,8 +1783,14 @@
         mt1: 'FTS5 full-text query', mt2: 'Read structured blocks', mt3: 'Create doc + live UI refresh', mt4: 'Atomic ⌘Z-undoable write',
         mcp_compat: 'DIRECT MODEL & AGENT COMPATIBILITY', copy_mcp: 'Copy mcp.json', copy: 'Copy', copied: 'Copied',
         mob_kicker: 'Native iOS & Android', mob_h2: 'One Rust codebase. <em>Zero WebView.</em>',
-        mob_lead: 'The same GPU-rendered UI compiles natively to iOS Metal and Android Vulkan/GLES — featuring our floating glass capsule navigation dock and self-hosted HLC sync over LAN or Tailscale.',
-        dock_hint: 'TRY THE NEW iOS FLOATING GLASS DOCK', dk_home: 'Home', dk_search: 'Search',
+        mob_lead: 'The same GPU-rendered UI compiles natively to iOS Metal and Android Vulkan/GLES — Paper Light & Deep Charcoal skins for workspaces, databases, and code docs.',
+        ph1_t: 'Workspace Home', ph1_s: 'Paper Light · Floating Dock',
+        ph2_t: 'Page Reader', ph2_s: 'Paper Light · Zero WebView',
+        ph3_t: 'Database · Dark', ph3_s: '5 Views · Status & Priority Pills',
+        ph4_t: 'Codebase · Dark', ph4_s: 'Rust & JSON Code Blocks · Callouts',
+        dock_kicker: 'Interactive Component', dock_title: 'Floating Glass Dock',
+        dock_desc: 'Tap the capsule tabs or detached compose orb to feel how the active pill expands while keeping secondary navigation quiet and effortless to reach one-handed.',
+        dk_dark: 'Dark', dk_light: 'Light', dk_home: 'Home', dk_search: 'Search',
         dk_msg_home: 'Active: Workspace Home — Quick jump, favorites & collapsible private tree',
         dk_msg_search: 'Active: Instant Search — Sub-millisecond SQLite FTS5 across all pages',
         dk_msg_ai: 'Active: AI Home — Persistent threads with local Ollama / vLLM / Claude',
@@ -1728,8 +1844,14 @@
         mt1: 'FTS5 毫秒级全文检索', mt2: '读取结构化块树', mt3: '新建页面并实时刷新桌面', mt4: '支持 ⌘Z 原子撤销的写入',
         mcp_compat: '原生兼容模型与外部代理', copy_mcp: '复制 mcp.json', copy: '复制', copied: '已复制',
         mob_kicker: '原生 iOS 与 Android', mob_h2: '同一份 Rust 代码，<em>零 WebView 套壳。</em>',
-        mob_lead: '同一套 GPU UI 引擎直接编译至 iOS Metal 与 Android Vulkan/GLES，搭载全新悬浮玻璃胶囊导航岛与局域网 / Tailscale 自托管增量同步。',
-        dock_hint: '亲手点一下全新 iOS 悬浮玻璃导航岛', dk_home: '主页', dk_search: '搜索',
+        mob_lead: '同一套 GPU UI 引擎直接编译至 iOS Metal 与 Android Vulkan/GLES，完整覆盖纸白与夜间深炭双皮肤——工作区、数据库编辑与代码块文档掌上原生畅写。',
+        ph1_t: '工作区主页', ph1_s: '纸白浅色 · 悬浮玻璃导航岛',
+        ph2_t: '页面阅读态', ph2_s: '纸白浅色 · 零 WebView',
+        ph3_t: '数据库 · 夜间皮肤', ph3_s: '5 视图 · 状态与优先级胶囊',
+        ph4_t: '代码库 · 夜间皮肤', ph4_s: 'Rust/JSON 代码块 · Callout',
+        dock_kicker: '交互体验', dock_title: '悬浮玻璃导航岛',
+        dock_desc: '点击下方胶囊页签或独立新建浮球，并切换深浅皮肤，亲手体验单手顺手的展开式悬浮导航。',
+        dk_dark: '夜间皮肤', dk_light: '浅色皮肤', dk_home: '主页', dk_search: '搜索',
         dk_msg_home: '当前：工作区主页 — 快捷继续、收藏与可折叠私人目录树',
         dk_msg_search: '当前：毫秒全文搜索 — SQLite FTS5 全库即时检索',
         dk_msg_ai: '当前：AI 主页 — 持久化多会话直连 Ollama / vLLM / Claude',
@@ -2043,6 +2165,12 @@
     document.getElementById('simOrb').addEventListener('click', () => {
       activeDock = 'new';
       updateDockStatus('new');
+    });
+    document.querySelectorAll('#dockSkinToggle button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#dockSkinToggle button').forEach((b) => b.classList.toggle('active', b === btn));
+        document.getElementById('dockStagePreview').classList.toggle('sim-dark', btn.dataset.skin === 'dark');
+      });
     });
 
     // Cursor Spotlight on Cards
