@@ -783,9 +783,9 @@
     <!-- Hero -->
     <section class="hero" id="workspace">
       <div class="wrap">
-        <a class="announce" href="https://github.com/JHdehao/runotion/releases/tag/v0.1.0" target="_blank" rel="noopener">
-          <span class="announce-tag">v0.1.0</span>
-          <span data-i18n="announce">Open source under MIT · Built-in MCP &amp; iOS Floating Dock →</span>
+        <a class="announce" href="https://github.com/JHdehao/runotion/releases/tag/v0.1.1" target="_blank" rel="noopener">
+          <span class="announce-tag">v0.1.1</span>
+          <span data-i18n="announce">Full cross-platform release · macOS, Linux, Windows, iOS &amp; Android →</span>
         </a>
 
         <img class="hero-icon" src="assets/AppIcon-1024.png" alt="Runotion app icon" />
@@ -793,16 +793,16 @@
         <h1 data-i18n-html="hero_h1">Your notes, local-first. <em>AI-native, pure Rust.</em></h1>
 
         <p class="hero-sub" data-i18n="hero_sub">
-          A fast, zero-Electron personal workspace powered by GPU rendering and local SQLite WAL + FTS5. Structured databases, streaming local AI with atomic ⌘Z undo, built-in MCP, and native iOS — all from one Rust codebase.
+          A fast, zero-Electron personal workspace powered by GPU rendering and local SQLite WAL + FTS5. Structured databases, streaming local AI with atomic ⌘Z undo, built-in MCP, and native iOS &amp; Android — all from one Rust codebase.
         </p>
 
         <div class="hero-cta">
-          <a class="btn btn-lg btn-primary" id="heroDownloadBtn" href="#download" data-i18n="cta_download">Download v0.1.0</a>
+          <a class="btn btn-lg btn-primary" id="heroDownloadBtn" href="#download" data-i18n="cta_download">Download v0.1.1</a>
           <a class="btn btn-lg btn-outline" href="https://github.com/JHdehao/runotion" target="_blank" rel="noopener" data-i18n="cta_github">View on GitHub</a>
           <button class="btn btn-lg btn-outline" id="watchFilmBtn" data-i18n="cta_film">▶ Watch 20s Launch Film</button>
         </div>
         <p class="hero-note" data-i18n="hero_note">
-          Linux · Windows · macOS · iOS · MIT License · Zero cloud lock-in
+          macOS · Linux · Windows · iOS · Android · MIT License · Zero cloud lock-in
         </p>
 
         <div class="stage-tabs" role="tablist" aria-label="Workspace preview">
@@ -820,7 +820,7 @@
           </div>
           <div class="stage-pane" data-pane="film">
             <video id="launchVideo" controls preload="none" poster="screenshots/en/desktop-dark-ai.png">
-              <source src="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4" type="video/mp4" />
+              <source src="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-launch-1080p.mp4" type="video/mp4" />
             </video>
           </div>
         </div>
@@ -1114,9 +1114,9 @@
             <div class="label" data-i18n="dl_eyebrow">Get Runotion</div>
             <h2 data-i18n-html="dl_h2">Download <em>or build from source.</em></h2>
           </div>
-          <a class="ver-pill" href="https://github.com/JHdehao/runotion/releases/tag/v0.1.0" target="_blank" rel="noopener">
+          <a class="ver-pill" href="https://github.com/JHdehao/runotion/releases/tag/v0.1.1" target="_blank" rel="noopener">
             <span class="ver-dot"></span>
-            <span>Version v0.1.0</span>
+            <span>Version v0.1.1</span>
           </a>
         </div>
 
@@ -1124,16 +1124,54 @@
           <div class="dl-row">
             <div class="dl-os">
               <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20.94c1.5 0 2.75 1.06 4 1.06 3 0 6-8 6-12.22A4.91 4.91 0 0 0 17 5c-2.22 0-4 1.44-5 2-1-.56-2.78-2-5-2a4.9 4.9 0 0 0-5 4.78C2 14 5 22 8 22c1.25 0 2.5-1.06 4-1.06Z"/><path d="M10 2c1 .5 2 2 2 5"/></svg>
+              </div>
+              <div>
+                <strong>macOS</strong>
+                <span data-i18n="dl_mac_sub">macOS 13+ · Native Metal · Apple Silicon &amp; Intel</span>
+              </div>
+            </div>
+            <div class="dl-actions">
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-macos-arm64.dmg">
+                <span>Apple Silicon</span>
+                <span class="dl-ext">.dmg</span>
+              </a>
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-macos-x86_64.dmg">
+                <span>Intel</span>
+                <span class="dl-ext">.dmg</span>
+              </a>
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-aarch64-apple-darwin.tar.gz">
+                <span>ARM64</span>
+                <span class="dl-ext">.tar.gz</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-os">
+              <div class="glyph">
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
               </div>
               <div>
                 <strong>Linux</strong>
-                <span data-i18n="dl_linux_sub">x86_64 · Wayland &amp; X11 · Vulkan / OpenGL</span>
+                <span data-i18n="dl_linux_sub">x86_64 &amp; ARM64 · Wayland / X11 · Vulkan / OpenGL</span>
               </div>
             </div>
             <div class="dl-actions">
-              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-x86_64-unknown-linux-gnu.tar.gz">
-                <span>Linux x86_64</span>
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-linux-amd64.deb">
+                <span>Debian / Ubuntu</span>
+                <span class="dl-ext">.deb</span>
+              </a>
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-x86_64-unknown-linux-gnu.tar.gz">
+                <span>Linux x64</span>
+                <span class="dl-ext">.tar.gz</span>
+              </a>
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-linux-arm64.deb">
+                <span>ARM64</span>
+                <span class="dl-ext">.deb</span>
+              </a>
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-aarch64-unknown-linux-gnu.tar.gz">
+                <span>ARM64</span>
                 <span class="dl-ext">.tar.gz</span>
               </a>
             </div>
@@ -1150,28 +1188,10 @@
               </div>
             </div>
             <div class="dl-actions">
-              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-x86_64-pc-windows-msvc.zip">
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-x86_64-pc-windows-msvc.zip">
                 <span>Windows x64</span>
                 <span class="dl-ext">.zip</span>
               </a>
-            </div>
-          </div>
-
-          <div class="dl-row">
-            <div class="dl-os">
-              <div class="glyph">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-              </div>
-              <div>
-                <strong data-i18n="dl_src_t">macOS / Build from Source</strong>
-                <span data-i18n="dl_src_sub">Rust 1.85+ (Edition 2024) · Single cargo command</span>
-              </div>
-            </div>
-            <div class="dl-actions">
-              <button class="dl-btn" data-copy="git clone https://github.com/JHdehao/runotion.git && cd runotion && cargo run --release -p runotion-app --bin runotion-app">
-                <span data-i18n="dl_copy_cmd">Copy cargo command</span>
-                <span class="dl-ext">cargo</span>
-              </button>
             </div>
           </div>
 
@@ -1182,14 +1202,50 @@
               </div>
               <div>
                 <strong>iOS</strong>
-                <span data-i18n="dl_ios_sub">Native Rune Metal build · Floating Glass Dock · Sideload IPA script included</span>
+                <span data-i18n="dl_ios_sub">iOS 16+ · Native Metal · Floating Glass Dock · Sign via AltStore / SideStore / Xcode</span>
               </div>
             </div>
             <div class="dl-actions">
-              <a class="dl-btn" href="https://github.com/JHdehao/runotion/blob/main/scripts/build-ipa.sh" target="_blank" rel="noopener">
-                <span>build-ipa.sh</span>
-                <span class="dl-ext">GitHub</span>
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-ios-arm64.ipa">
+                <span>iPhone &amp; iPad</span>
+                <span class="dl-ext">.ipa</span>
               </a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-os">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="9" width="14" height="11" rx="2"/><path d="M8 9V7a4 4 0 0 1 8 0v2M9 4l-1.5-2M15 4l1.5-2"/></svg>
+              </div>
+              <div>
+                <strong>Android</strong>
+                <span data-i18n="dl_android_sub">Android 8.0+ (API 26+) · Native arm64-v8a Vulkan / GLES APK</span>
+              </div>
+            </div>
+            <div class="dl-actions">
+              <a class="dl-btn" href="https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-android-arm64.apk">
+                <span>Android ARM64</span>
+                <span class="dl-ext">.apk</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="dl-row">
+            <div class="dl-os">
+              <div class="glyph">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </div>
+              <div>
+                <strong data-i18n="dl_src_t">Build from Source</strong>
+                <span data-i18n="dl_src_sub">Rust 1.85+ (Edition 2024) · Single cargo command</span>
+              </div>
+            </div>
+            <div class="dl-actions">
+              <button class="dl-btn" data-copy="git clone https://github.com/JHdehao/runotion.git && cd runotion && cargo run --release -p runotion-app --bin runotion-app">
+                <span data-i18n="dl_copy_cmd">Copy cargo command</span>
+                <span class="dl-ext">cargo</span>
+              </button>
             </div>
           </div>
         </div>
@@ -1226,13 +1282,13 @@
         nav_features: 'AI & MCP',
         nav_faq: 'FAQ',
         nav_download: 'Download',
-        announce: 'Open source under MIT · Built-in MCP & iOS Floating Dock →',
+        announce: 'Full cross-platform release · macOS, Linux, Windows, iOS & Android →',
         hero_h1: 'Your notes, local-first. <em>AI-native, pure Rust.</em>',
-        hero_sub: 'A fast, zero-Electron personal workspace powered by GPU rendering and local SQLite WAL + FTS5. Structured databases, streaming local AI with atomic ⌘Z undo, built-in MCP, and native iOS — all from one Rust codebase.',
-        cta_download: 'Download v0.1.0',
+        hero_sub: 'A fast, zero-Electron personal workspace powered by GPU rendering and local SQLite WAL + FTS5. Structured databases, streaming local AI with atomic ⌘Z undo, built-in MCP, and native iOS & Android — all from one Rust codebase.',
+        cta_download: 'Download v0.1.1',
         cta_github: 'View on GitHub',
         cta_film: '▶ Watch 20s Launch Film',
-        hero_note: 'Linux · Windows · macOS · iOS · MIT License · Zero cloud lock-in',
+        hero_note: 'macOS · Linux · Windows · iOS · Android · MIT License · Zero cloud lock-in',
         tab_dark: 'Dark + Embedded AI',
         tab_light: 'Paper Light',
         tab_film: '▶ Launch Film (1080p60)',
@@ -1300,12 +1356,14 @@
         a4: 'No. Runotion is an independent, community-built MIT open-source project written from scratch in Rust and is not affiliated with, endorsed by, or sponsored by Notion Labs, Inc.',
         dl_eyebrow: 'Get Runotion',
         dl_h2: 'Download <em>or build from source.</em>',
-        dl_linux_sub: 'x86_64 · Wayland & X11 · Vulkan / OpenGL',
+        dl_mac_sub: 'macOS 13+ · Native Metal · Apple Silicon & Intel',
+        dl_linux_sub: 'x86_64 & ARM64 · Wayland / X11 · Vulkan / OpenGL',
         dl_win_sub: 'x86_64 · Native DirectX / Vulkan binary',
-        dl_src_t: 'macOS / Build from Source',
+        dl_ios_sub: 'iOS 16+ · Native Metal · Floating Glass Dock · Sign via AltStore / SideStore / Xcode',
+        dl_android_sub: 'Android 8.0+ (API 26+) · Native arm64-v8a Vulkan / GLES APK',
+        dl_src_t: 'Build from Source',
         dl_src_sub: 'Rust 1.85+ (Edition 2024) · Single cargo command',
         dl_copy_cmd: 'Copy cargo command',
-        dl_ios_sub: 'Native Rune Metal build · Floating Glass Dock · Sideload IPA script included',
         foot_releases: 'Releases',
         foot_note: 'Independent open-source project · Not affiliated with Notion Labs, Inc.'
       },
@@ -1316,13 +1374,13 @@
         nav_features: 'AI 与 MCP',
         nav_faq: '常见问题',
         nav_download: '下载',
-        announce: 'MIT 开源发布 · 内置 MCP 与 iOS 悬浮导航岛 →',
+        announce: 'v0.1.1 全平台正式发布 · macOS / Linux / Windows / iOS / Android →',
         hero_h1: '你的笔记，本地优先。<em>AI 原生，纯 Rust 打造。</em>',
-        hero_sub: '零 Electron、零云端锁定的个人知识工作台。基于 GPU 渲染与本地 SQLite WAL + FTS5，内置多视图数据库、支持单步 ⌘Z 撤销的本地大模型 Agent、MCP 接口与原生 iOS 端。',
-        cta_download: '下载 v0.1.0',
+        hero_sub: '零 Electron、零云端锁定的个人知识工作台。基于 GPU 渲染与本地 SQLite WAL + FTS5，内置多视图数据库、支持单步 ⌘Z 撤销的本地大模型 Agent、MCP 接口与原生 iOS / Android 端。',
+        cta_download: '下载 v0.1.1',
         cta_github: '前往 GitHub',
         cta_film: '▶ 观看 20 秒宣传片',
-        hero_note: 'Linux · Windows · macOS · iOS · MIT 开源协议 · 数据完全归你所有',
+        hero_note: 'macOS · Linux · Windows · iOS · Android · MIT 开源协议 · 数据完全归你所有',
         tab_dark: '深炭暗色 + 嵌入式 AI',
         tab_light: '纸白浅色',
         tab_film: '▶ 产品宣传片 (1080p60)',
@@ -1390,12 +1448,14 @@
         a4: '没有。Runotion 是完全独立、从零以 Rust 编写的 MIT 开源社区项目，与 Notion Labs, Inc. 无任何隶属、背书或赞助关系。',
         dl_eyebrow: '获取 Runotion',
         dl_h2: '直接下载，<em>或从源码编译。</em>',
-        dl_linux_sub: 'x86_64 · Wayland / X11 · Vulkan / OpenGL',
+        dl_mac_sub: 'macOS 13+ · 原生 Metal 渲染 · Apple Silicon 与 Intel',
+        dl_linux_sub: 'x86_64 & ARM64 · Wayland / X11 · Vulkan / OpenGL',
         dl_win_sub: 'x86_64 · 原生 DirectX / Vulkan 二进制包',
-        dl_src_t: 'macOS / 从源码编译',
+        dl_ios_sub: 'iOS 16+ · 原生 Metal · 悬浮玻璃导航岛 · 支持 AltStore / SideStore / Xcode 签装',
+        dl_android_sub: 'Android 8.0+ (API 26+) · 原生 arm64-v8a Vulkan / GLES APK',
+        dl_src_t: '从源码编译',
         dl_src_sub: 'Rust 1.85+ (Edition 2024) · 一行 cargo 命令即运行',
         dl_copy_cmd: '复制 cargo 命令',
-        dl_ios_sub: '原生 Rune Metal 构建 · 全新悬浮玻璃导航岛 · 附带 IPA 打包脚本',
         foot_releases: '发布版本',
         foot_note: '独立 MIT 开源项目 · 与 Notion Labs, Inc. 无关联'
       }

@@ -70,6 +70,16 @@ https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
 
 ## 快速开始
 
+### 全平台预编译下载（`v0.1.1`）
+
+| 平台 | 下载包 |
+| :--- | :--- |
+| **macOS** | [Apple Silicon `.dmg`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-macos-arm64.dmg) · [Intel `.dmg`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-macos-x86_64.dmg) · [ARM64 `.tar.gz`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-aarch64-apple-darwin.tar.gz) · [Intel `.tar.gz`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-x86_64-apple-darwin.tar.gz) |
+| **Linux** | [x86_64 `.deb`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-linux-amd64.deb) · [x86_64 `.tar.gz`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-x86_64-unknown-linux-gnu.tar.gz) · [ARM64 `.deb`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-linux-arm64.deb) · [ARM64 `.tar.gz`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-aarch64-unknown-linux-gnu.tar.gz) |
+| **Windows** | [Windows x64 `.zip`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-x86_64-pc-windows-msvc.zip) |
+| **iOS** | [iOS ARM64 `.ipa`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-ios-arm64.ipa) *（可用 AltStore / SideStore / Sideloadly / Xcode 签装）* |
+| **Android** | [Android ARM64 `.apk`](https://github.com/JHdehao/runotion/releases/download/v0.1.1/runotion-android-arm64.apk) |
+
 ### 环境要求
 
 - **Rust 工具链**（Edition 2024 / Rust 1.85+）
