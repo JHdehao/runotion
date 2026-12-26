@@ -1,5 +1,6 @@
 //! Notion 1:1 左侧栏（桌面可折常驻 / 移动端滑出抽屉）
 
+use crate::state::drag_reorder::{PageDragPayload, PageDropZone};
 use crate::state::{AppState, NavView, SettingsTab};
 use crate::theme::{NotionTheme, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
@@ -730,6 +731,17 @@ fn sidebar_page_row(
     let pid_expand = page.id.clone();
     let pid_child = page.id.clone();
     let pid_menu = page.id.clone();
+    let pid_drag = page.id.clone();
+    let pid_drag_start = page.id.clone();
+    let pid_accept = page.id.clone();
+    let pid_drop_hover = page.id.clone();
+    let pid_drop = page.id.clone();
+    let is_dragging_me = s.dragging_page_id.as_ref() == Some(&page.id);
+    let drop_zone = s
+        .page_drop_target
+        .as_ref()
+        .filter(|dt| dt.target_page_id == page.id)
+        .map(|dt| dt.zone);
     let hover_key = row_key.clone();
     let indent = 8.0 + (depth as f32) * 14.0;
     let page_icon = icons::page_kind(page.kind);
@@ -748,14 +760,39 @@ fn sidebar_page_row(
         .gap(5.0)
         .center_y()
         .radius(radius::MD)
-        .fill(if active {
+        .fill(if drop_zone == Some(PageDropZone::Inside) {
+            t.ai_soft
+        } else if active {
             t.active
         } else {
             rune::Color::TRANSPARENT
         })
+        .border(
+            if drop_zone == Some(PageDropZone::Inside) {
+                1.5
+            } else {
+                0.0
+            },
+            t.blue,
+        )
         .hover(t.hover)
-        .cursor(Cursor::Pointer)
+        .cursor(if is_dragging_me {
+            Cursor::Grabbing
+        } else {
+            Cursor::Pointer
+        })
+        .drag_payload(PageDragPayload { page_id: pid_drag })
+        .drag_preview_label(title_str)
+        .on_payload_drag_start(move |st: &mut AppState, _p, _tx| {
+            st.begin_page_drag(&pid_drag_start);
+        })
+        .on_payload_drag_end(|st: &mut AppState, _outcome, _tx| {
+            st.end_page_drag();
+        })
         .on_press(move |st: &mut AppState| st.open_page_from_sidebar(&pid_open));
+    if is_dragging_me {
+        row_el = row_el.opacity(0.42);
+    }
 
     if !is_drawer {
         row_el = row_el.on_hover_change(move |st: &mut AppState, entered, _tx| {
@@ -835,5 +872,59 @@ fn sidebar_page_row(
             );
     }
 
-    row_el
+    let mut wrap = col()
+        .key(format!("sb-wrap-{}", page.id))
+        .w_full()
+        .accepts_payload(move |_st: &AppState, payload| {
+            payload
+                .downcast_ref::<PageDragPayload>()
+                .is_some_and(|p| p.page_id != pid_accept)
+        })
+        .on_payload_hover(move |st: &mut AppState, hover, _tx| {
+            if hover.left() {
+                st.clear_page_drag_hover(&pid_drop_hover);
+            } else if let Some(pt) = hover.point() {
+                let ratio = if pt.h > 0.0 { pt.y / pt.h } else { 0.5 };
+                let zone = if ratio < 0.28 {
+                    PageDropZone::Before
+                } else if ratio > 0.72 {
+                    PageDropZone::After
+                } else {
+                    PageDropZone::Inside
+                };
+                st.update_page_drag_hover(&pid_drop_hover, zone);
+            }
+        })
+        .on_payload_drop_as(
+            move |st: &mut AppState, payload: &PageDragPayload, pt, _tx| {
+                let ratio = if pt.h > 0.0 { pt.y / pt.h } else { 0.5 };
+                let zone = if ratio < 0.28 {
+                    PageDropZone::Before
+                } else if ratio > 0.72 {
+                    PageDropZone::After
+                } else {
+                    PageDropZone::Inside
+                };
+                let _ = st.reorder_or_nest_page(&payload.page_id, &pid_drop, zone);
+            },
+        );
+
+    if drop_zone == Some(PageDropZone::Before) {
+        wrap = wrap.child(
+            el().w_full()
+                .pl(indent)
+                .pr(6.0)
+                .child(el().w_full().h(2.0).radius(1.0).fill(t.blue)),
+        );
+    }
+    wrap = wrap.child(row_el);
+    if drop_zone == Some(PageDropZone::After) {
+        wrap = wrap.child(
+            el().w_full()
+                .pl(indent)
+                .pr(6.0)
+                .child(el().w_full().h(2.0).radius(1.0).fill(t.blue)),
+        );
+    }
+    wrap
 }

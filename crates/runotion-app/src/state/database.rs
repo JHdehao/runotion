@@ -1,0 +1,483 @@
+//! Phase 3：Notion 多视图数据库引擎与 Row Peek 侧边编辑状态
+
+use super::{AppState, PeekMode, RowPeekState};
+use rune::TextEdit;
+use runotion_core::{
+    AiAutofillConfig, BlockKind, DbProperty, DbView, FilterGroup, FilterOp, FilterRule, Id,
+    PropertyConfig, PropertyType, PropertyValue, RichText, SelectOption, SortDirection, SortRule,
+    Store, UpdatePagePatch, now_ms, position,
+};
+use std::collections::HashMap;
+
+impl AppState {
+    pub fn create_new_database(&mut self, parent_id: Option<Id>) {
+        self.flush_edits_to_store();
+        if let Some(pid) = &parent_id {
+            self.expanded_pages.insert(pid.clone());
+        }
+        if let Ok(db) =
+            self.store
+                .create_default_database(parent_id, "新建数据库".to_string(), Some("🗂️".into()))
+        {
+            self.reload_sidebar();
+            self.select_page(&db.id);
+        }
+    }
+
+    pub fn active_db_view(&self) -> Option<&DbView> {
+        let vid = self.active_db_view_id.as_ref()?;
+        self.db_views
+            .iter()
+            .find(|v| &v.id == vid)
+            .or_else(|| self.db_views.first())
+    }
+
+    pub fn reload_active_database(&mut self) {
+        let Some(db_id) = self.active_page_id.clone() else {
+            return;
+        };
+        let props = self.store.list_db_properties(&db_id).unwrap_or_default();
+        self.db_views = self.store.list_db_views(&db_id).unwrap_or_default();
+        if self.active_db_view_id.is_none()
+            || !self
+                .db_views
+                .iter()
+                .any(|v| Some(&v.id) == self.active_db_view_id.as_ref())
+        {
+            self.active_db_view_id = self.db_views.first().map(|v| v.id.clone());
+        }
+
+        let mut cfg = self
+            .active_db_view()
+            .map(|v| v.config.clone())
+            .unwrap_or_default();
+
+        if let Some(status_val) = &self.db_filter_status
+            && let Some(sp) = props
+                .iter()
+                .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+        {
+            cfg.filter = FilterGroup {
+                rules: vec![FilterRule {
+                    property_id: sp.id.clone(),
+                    op: FilterOp::Equals,
+                    value: status_val.clone(),
+                }],
+                ..Default::default()
+            };
+        }
+        if let Some(asc) = self.db_sort_asc
+            && let Some(tp) = props.iter().find(|p| p.prop_type == PropertyType::Title)
+        {
+            cfg.sorts = vec![SortRule {
+                property_id: tp.id.clone(),
+                direction: if asc {
+                    SortDirection::Asc
+                } else {
+                    SortDirection::Desc
+                },
+            }];
+        }
+
+        let q = self.db_search.text.trim().to_string();
+        let search_arg = if q.is_empty() { None } else { Some(q.as_str()) };
+        self.db_query = self.store.query_database(&db_id, &cfg, search_arg).ok();
+    }
+
+    pub fn select_db_view(&mut self, view_id: &Id) {
+        self.active_db_view_id = Some(view_id.clone());
+        self.reload_active_database();
+    }
+
+    pub fn cycle_db_filter(&mut self) {
+        let Some(q) = &self.db_query else {
+            return;
+        };
+        let opts: Vec<String> = q
+            .properties
+            .iter()
+            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+            .map(|p| p.config.options.iter().map(|o| o.name.clone()).collect())
+            .unwrap_or_default();
+        if opts.is_empty() {
+            self.db_filter_status = None;
+        } else {
+            self.db_filter_status = match &self.db_filter_status {
+                None => opts.first().cloned(),
+                Some(cur) => {
+                    let pos = opts.iter().position(|o| o == cur);
+                    pos.and_then(|i| opts.get(i + 1).cloned())
+                }
+            };
+        }
+        self.reload_active_database();
+    }
+
+    pub fn toggle_db_sort(&mut self) {
+        self.db_sort_asc = match self.db_sort_asc {
+            None => Some(true),
+            Some(true) => Some(false),
+            Some(false) => None,
+        };
+        self.reload_active_database();
+    }
+
+    pub fn step_db_calendar_month(&mut self, delta: i32) {
+        let total = self.db_cal_year * 12 + (self.db_cal_month as i32 - 1) + delta;
+        self.db_cal_year = total.div_euclid(12);
+        self.db_cal_month = (total.rem_euclid(12) + 1) as u32;
+    }
+
+    pub fn create_db_row_in_group(&mut self, db_id: &Id, group_value: Option<&str>) {
+        let props = self.store.list_db_properties(db_id).unwrap_or_default();
+        let mut init_vals = Vec::new();
+        if let Some(gv) = group_value
+            && let Some(gp) = props
+                .iter()
+                .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+        {
+            let val = if gp.prop_type == PropertyType::Status {
+                PropertyValue::Status {
+                    value: gv.to_string(),
+                }
+            } else {
+                PropertyValue::Select {
+                    value: gv.to_string(),
+                }
+            };
+            init_vals.push((gp.id.clone(), val));
+        }
+        if let Ok(row) = self
+            .store
+            .create_db_row(db_id, "新条目".to_string(), &init_vals)
+        {
+            if self.active_page_id.as_ref() == Some(db_id) {
+                self.reload_active_database();
+            }
+            self.open_row_peek(db_id, &row.page.id);
+        }
+    }
+
+    pub fn toggle_db_cell_checkbox(&mut self, db_id: &Id, row_id: &Id, prop_id: &Id) {
+        let cur = self
+            .store
+            .list_db_rows(db_id)
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|r| &r.page.id == row_id))
+            .and_then(|r| r.values.get(prop_id).cloned())
+            .is_some_and(|v| v.as_bool());
+        let _ = self
+            .store
+            .set_row_value(row_id, prop_id, &PropertyValue::Checkbox { value: !cur });
+        if self.active_page_id.as_ref() == Some(db_id) {
+            self.reload_active_database();
+        }
+    }
+
+    pub fn cycle_db_cell_option(&mut self, db_id: &Id, row_id: &Id, prop_id: &Id) {
+        let props = self.store.list_db_properties(db_id).unwrap_or_default();
+        let Some(prop) = props.iter().find(|p| &p.id == prop_id) else {
+            return;
+        };
+        if prop.config.options.is_empty() {
+            return;
+        }
+        let cur_text = self
+            .store
+            .list_db_rows(db_id)
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|r| &r.page.id == row_id))
+            .and_then(|r| r.values.get(prop_id).cloned())
+            .map(|v| v.display_text())
+            .unwrap_or_default();
+        let idx = prop
+            .config
+            .options
+            .iter()
+            .position(|o| o.name == cur_text)
+            .map(|i| (i + 1) % prop.config.options.len())
+            .unwrap_or(0);
+        let next_name = prop.config.options[idx].name.clone();
+        let next_val = match prop.prop_type {
+            PropertyType::Status => PropertyValue::Status { value: next_name },
+            PropertyType::MultiSelect => PropertyValue::MultiSelect {
+                values: vec![next_name],
+            },
+            _ => PropertyValue::Select { value: next_name },
+        };
+        let _ = self.store.set_row_value(row_id, prop_id, &next_val);
+        if self.active_page_id.as_ref() == Some(db_id) {
+            self.reload_active_database();
+        }
+    }
+
+    pub fn set_db_cell_option(&mut self, db_id: &Id, row_id: &Id, prop_id: &Id, opt: &str) {
+        let props = self.store.list_db_properties(db_id).unwrap_or_default();
+        let Some(prop) = props.iter().find(|p| &p.id == prop_id) else {
+            return;
+        };
+        let next_val = match prop.prop_type {
+            PropertyType::Status => PropertyValue::Status {
+                value: opt.to_string(),
+            },
+            PropertyType::MultiSelect => {
+                let mut cur = match self
+                    .store
+                    .list_db_rows(db_id)
+                    .ok()
+                    .and_then(|rs| rs.into_iter().find(|r| &r.page.id == row_id))
+                    .and_then(|r| r.values.get(prop_id).cloned())
+                {
+                    Some(PropertyValue::MultiSelect { values }) => values,
+                    _ => Vec::new(),
+                };
+                if let Some(pos) = cur.iter().position(|x| x == opt) {
+                    cur.remove(pos);
+                } else {
+                    cur.push(opt.to_string());
+                }
+                PropertyValue::MultiSelect { values: cur }
+            }
+            _ => PropertyValue::Select {
+                value: opt.to_string(),
+            },
+        };
+        let _ = self.store.set_row_value(row_id, prop_id, &next_val);
+        if self.active_page_id.as_ref() == Some(db_id) {
+            self.reload_active_database();
+        }
+    }
+
+    pub fn add_db_property(&mut self, prop_type: PropertyType) {
+        let Some(db_id) = self.active_page_id.clone() else {
+            return;
+        };
+        let props = self.store.list_db_properties(&db_id).unwrap_or_default();
+        let raw_name = self.db_new_prop_name.text.trim().to_string();
+        let name = if raw_name.is_empty() {
+            format!("{}{}", prop_type.display_label(), props.len() + 1)
+        } else {
+            raw_name
+        };
+        let pos = props
+            .last()
+            .map(|p| position::after(&p.position))
+            .unwrap_or_else(position::first);
+        let config = match prop_type {
+            PropertyType::Select | PropertyType::MultiSelect => PropertyConfig {
+                options: vec![
+                    SelectOption::new("选项 A", "blue"),
+                    SelectOption::new("选项 B", "purple"),
+                    SelectOption::new("选项 C", "green"),
+                ],
+                ..Default::default()
+            },
+            PropertyType::Status => PropertyConfig {
+                options: vec![
+                    SelectOption::new("待办", "gray"),
+                    SelectOption::new("进行中", "blue"),
+                    SelectOption::new("已完成", "green"),
+                ],
+                ..Default::default()
+            },
+            PropertyType::Formula => PropertyConfig {
+                formula_expr: Some(r#"concat("★ ", prop("名称"))"#.to_string()),
+                ..Default::default()
+            },
+            _ => PropertyConfig::default(),
+        };
+        let ai_autofill = if prop_type == PropertyType::Text && name.contains("AI") {
+            Some(AiAutofillConfig {
+                prompt: "用一句话总结该记录的重点".to_string(),
+                auto_on_new_row: false,
+            })
+        } else {
+            None
+        };
+        let _ = self.store.upsert_db_property(&DbProperty {
+            id: Id::new(),
+            database_id: db_id,
+            name,
+            prop_type,
+            config,
+            ai_autofill,
+            position: pos,
+            updated_at: now_ms(),
+            hlc: String::new(),
+        });
+        self.db_new_prop_name = TextEdit::new("");
+        self.db_add_prop_open = false;
+        self.reload_active_database();
+    }
+
+    /// 打开数据库行 Peek 预览抽屉（桌面 Side/Center Peek，移动端 Bottom Sheet）
+    pub fn open_row_peek(&mut self, database_id: &Id, row_id: &Id) {
+        self.flush_peek_edits();
+        let Ok(page) = self.store.get_page(row_id) else {
+            return;
+        };
+        let props = self.store.list_db_properties(database_id).unwrap_or_default();
+        let row_vals = self
+            .store
+            .list_db_rows(database_id)
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|r| &r.page.id == row_id))
+            .map(|r| r.values)
+            .unwrap_or_default();
+        let mut prop_edits = HashMap::new();
+        for p in &props {
+            let txt = row_vals
+                .get(&p.id)
+                .map(PropertyValue::display_text)
+                .unwrap_or_default();
+            prop_edits.insert(p.id.clone(), TextEdit::new(&txt));
+        }
+
+        let mut blocks = self.store.list_blocks(row_id).unwrap_or_default();
+        if blocks.is_empty()
+            && let Ok(b) = self.store.create_block(
+                row_id,
+                None,
+                None,
+                BlockKind::Paragraph,
+                RichText::empty(),
+            )
+        {
+            blocks.push(b);
+        }
+        let mut block_edits = HashMap::new();
+        for b in &blocks {
+            let mut e = TextEdit::new(b.content.plain_text());
+            e.set_single_line(false);
+            block_edits.insert(b.id.clone(), e);
+        }
+
+        self.row_peek = Some(RowPeekState {
+            database_id: database_id.clone(),
+            row_id: row_id.clone(),
+            mode: self
+                .row_peek
+                .as_ref()
+                .map(|p| p.mode)
+                .unwrap_or(PeekMode::Side),
+            title_edit: TextEdit::new(&page.title),
+            prop_edits,
+            blocks,
+            block_edits,
+        });
+    }
+
+    pub fn flush_peek_edits(&mut self) {
+        let Some(peek) = &mut self.row_peek else {
+            return;
+        };
+        let db_id = peek.database_id.clone();
+        let row_id = peek.row_id.clone();
+
+        // 1. 同步行标题
+        let new_title = peek.title_edit.text.clone();
+        if let Ok(cur) = self.store.get_page(&row_id)
+            && cur.title != new_title
+        {
+            let _ = self.store.update_page(
+                &row_id,
+                UpdatePagePatch {
+                    title: Some(new_title),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 2. 同步文本/数字/日期/链接等属性输入框
+        let props = self.store.list_db_properties(&db_id).unwrap_or_default();
+        for p in &props {
+            if matches!(
+                p.prop_type,
+                PropertyType::Title
+                    | PropertyType::Checkbox
+                    | PropertyType::Status
+                    | PropertyType::Select
+                    | PropertyType::MultiSelect
+                    | PropertyType::Relation
+                    | PropertyType::Rollup
+                    | PropertyType::Formula
+                    | PropertyType::CreatedTime
+                    | PropertyType::LastEditedTime
+            ) {
+                continue;
+            }
+            let Some(edit) = peek.prop_edits.get(&p.id) else {
+                continue;
+            };
+            let raw = edit.text.trim();
+            let val = if raw.is_empty() {
+                PropertyValue::Empty
+            } else {
+                match p.prop_type {
+                    PropertyType::Number => raw
+                        .parse::<f64>()
+                        .map(|value| PropertyValue::Number { value })
+                        .unwrap_or(PropertyValue::Empty),
+                    PropertyType::Date => PropertyValue::Date {
+                        start: raw.to_string(),
+                        end: None,
+                    },
+                    PropertyType::Url => PropertyValue::Url {
+                        value: raw.to_string(),
+                    },
+                    PropertyType::Email => PropertyValue::Email {
+                        value: raw.to_string(),
+                    },
+                    PropertyType::Phone => PropertyValue::Phone {
+                        value: raw.to_string(),
+                    },
+                    PropertyType::Files => PropertyValue::Files {
+                        names: raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                    },
+                    _ => PropertyValue::Text {
+                        value: raw.to_string(),
+                    },
+                }
+            };
+            let _ = self.store.set_row_value(&row_id, &p.id, &val);
+        }
+
+        // 3. 同步行内块正文
+        for b in &mut peek.blocks {
+            if let Some(edit) = peek.block_edits.get(&b.id)
+                && edit.text != b.content.plain_text()
+            {
+                b.content = RichText::from_plain(&edit.text);
+                b.updated_at = now_ms();
+                let _ = self.store.upsert_block(b);
+            }
+        }
+
+        if self.active_page_id.as_ref() == Some(&db_id) {
+            self.reload_active_database();
+        }
+    }
+
+    pub fn close_row_peek(&mut self) {
+        self.flush_peek_edits();
+        self.row_peek = None;
+    }
+
+    pub fn delete_peek_row(&mut self) {
+        let Some(peek) = self.row_peek.take() else {
+            return;
+        };
+        let _ = self.store.trash_page(&peek.row_id);
+        if self.active_page_id.as_ref() == Some(&peek.database_id) {
+            self.reload_active_database();
+        }
+        self.status_toast = Some("已删除该条目".to_string());
+    }
+
+    // ==================== Phase 4：模板库、导入与多端同步 ====================
+
+}

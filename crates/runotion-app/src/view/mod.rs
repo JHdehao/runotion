@@ -3,7 +3,6 @@
 pub mod ai_panel;
 pub mod database;
 pub mod editor;
-pub mod editor_image;
 pub mod icons;
 pub mod markdown;
 pub mod overlays;

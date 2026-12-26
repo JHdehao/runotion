@@ -1756,4 +1756,87 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("ai-keychain-status").is_some());
     }
+
+    #[test]
+    fn sidebar_page_drag_wikilinks_backlinks_and_rich_blocks() {
+        use crate::state::drag_reorder::PageDropZone;
+        use runotion_core::BlockKind;
+
+        let mut st = AppState::new_in_memory();
+        // 1) 创建两个新页面，测试侧边栏拖拽嵌套与防环
+        st.create_new_page(None);
+        let p_alpha = st.active_page_id.clone().unwrap();
+        st.title_edit = rune::TextEdit::new("Alpha 规范");
+        st.flush_edits_to_store();
+
+        st.create_new_page(None);
+        let p_beta = st.active_page_id.clone().unwrap();
+        st.title_edit = rune::TextEdit::new("Beta 实现");
+        st.flush_edits_to_store();
+
+        // 把 Beta 拖入 Alpha 成为子页面
+        assert!(st.reorder_or_nest_page(&p_beta, &p_alpha, PageDropZone::Inside));
+        assert_eq!(
+            st.pages.iter().find(|p| p.id == p_beta).unwrap().parent_id.as_ref(),
+            Some(&p_alpha)
+        );
+        // 禁止把父页面 Alpha 拖进其子页面 Beta（防循环）
+        assert!(!st.reorder_or_nest_page(&p_alpha, &p_beta, PageDropZone::Inside));
+
+        // 2) 在 Beta 中输入 `[[Alpha` 触发双向链接候选，插入 `[[Alpha 规范]]`
+        st.select_page(&p_beta);
+        let b0 = st.active_blocks[0].id.clone();
+        if let Some(ed) = st.block_edits.get_mut(&b0) {
+            *ed = rune::TextEdit::new("详见 [[Alpha");
+        }
+        st.flush_edits_to_store();
+        assert!(st.wikilink_menu.is_some());
+        assert!(st.filtered_wikilink_candidates().iter().any(|p| p.id == p_alpha));
+        st.insert_wikilink_to_page(&p_alpha);
+        assert!(st.wikilink_menu.is_none());
+        assert!(st.active_blocks[0].content.plain_text().contains("[[Alpha 规范]]"));
+
+        // 切到 Alpha 页：反向链接面板必须自动检出 Beta 实现
+        st.select_page(&p_alpha);
+        assert!(st.active_backlinks.iter().any(|h| h.source_page_id == p_beta));
+
+        // 3) 插入 SimpleTable / Math / Mermaid 并渲染验收
+        let ab0 = st.active_blocks[0].id.clone();
+        st.slash_menu = Some(crate::state::SlashMenuState {
+            block_id: ab0.clone(),
+            query: "table".into(),
+            selected_idx: 0,
+        });
+        st.execute_slash_command("table");
+        st.table_add_row(&ab0);
+        st.table_add_col(&ab0);
+        assert!(matches!(
+            st.active_blocks.iter().find(|b| b.id == ab0).map(|b| &b.kind),
+            Some(BlockKind::SimpleTable { rows, .. }) if rows.len() == 4 && rows[0].len() == 4
+        ));
+
+        st.insert_block_after(
+            Some(&ab0),
+            BlockKind::Math {
+                expression: "E = mc^2".into(),
+            },
+            "E = mc^2",
+        );
+        let math_id = st.active_blocks.last().unwrap().id.clone();
+        st.insert_block_after(
+            Some(&math_id),
+            BlockKind::Mermaid {
+                source: "flowchart TD\n  A --> B".into(),
+            },
+            "flowchart TD\n  A --> B",
+        );
+        let mermaid_id = st.active_blocks.last().unwrap().id.clone();
+
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("page-backlinks-panel").is_some());
+        assert!(rt.find(&format!("tbl-blk-{ab0}")).is_some());
+        assert!(rt.find(&format!("math-blk-{math_id}")).is_some());
+        assert!(rt.find(&format!("mermaid-blk-{mermaid_id}")).is_some());
+    }
 }

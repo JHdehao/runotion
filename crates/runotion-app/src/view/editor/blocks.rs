@@ -1,0 +1,545 @@
+//! 编辑器逐块渲染与拖拽排序交互（桌面手柄、蓝线落点、块正文分发）
+
+use super::image::render_image_block;
+use super::rich_blocks::{render_math_block, render_mermaid_block, render_simple_table_block};
+use crate::state::AppState;
+use crate::state::drag_reorder::BlockDragPayload;
+use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
+use crate::view::icons::{self, ic, sz};
+use crate::viewport::LayoutMetrics;
+use rune::{Cursor, El, col, el, row, text, text_input};
+use runotion_core::editor_ops::{DropPlacement, FlatBlockItem};
+use runotion_core::{Block, BlockKind, Id};
+
+pub(super) fn render_block_row(
+    s: &AppState,
+    block: &Block,
+    item: &FlatBlockItem,
+    typo: &PageTypography,
+    t: &NotionTheme,
+    m: &LayoutMetrics,
+) -> El {
+    let bid_add = block.id.clone();
+    let bid_menu = block.id.clone();
+    let bid_hover = block.id.clone();
+    let bid_drag = block.id.clone();
+    let bid_drag_start = block.id.clone();
+    let bid_accept = block.id.clone();
+    let bid_drop_hover = block.id.clone();
+    let bid_drop = block.id.clone();
+    let indent_px = (item.depth as f32) * 24.0;
+    let is_being_dragged = s.dragging_block_id.as_ref() == Some(&block.id);
+    let drop_line = s
+        .drag_drop_target
+        .as_ref()
+        .filter(|dt| dt.target_block_id == block.id)
+        .map(|dt| dt.placement);
+    let show_handles = s.hovered_block_id.as_ref() == Some(&block.id)
+        || s.block_menu_id.as_ref() == Some(&block.id)
+        || is_being_dragged;
+
+    let preview_label = {
+        let plain = block.content.plain_text();
+        let trimmed = plain.trim();
+        if !trimmed.is_empty() {
+            let mut out: String = trimmed.chars().take(24).collect();
+            if trimmed.chars().count() > 24 {
+                out.push('…');
+            }
+            out
+        } else {
+            match &block.kind {
+                BlockKind::Image { caption, .. } if !caption.trim().is_empty() => {
+                    format!("🖼 {}", caption.trim())
+                }
+                BlockKind::Image { .. } => s.locale.t("🖼 图片块", "🖼 Image").to_string(),
+                BlockKind::Divider => s.locale.t("— 分割线", "— Divider").to_string(),
+                BlockKind::InlineDatabase { .. } => {
+                    s.locale.t("⊞ 内嵌数据库", "⊞ Database").to_string()
+                }
+                _ => s.locale.t("移动块", "Move block").to_string(),
+            }
+        }
+    };
+
+    // 标题块顶部间距放在整行上，确保左侧 `+ ⋮⋮` 手柄始终对准标题第一行中线
+    let row_pt = match block.kind {
+        BlockKind::Heading { level: 1 } => 18.0,
+        BlockKind::Heading { level: 2 } => 12.0,
+        BlockKind::Heading { level: 3 } => 8.0,
+        _ => 2.0,
+    };
+    let handle_pt = match block.kind {
+        BlockKind::Heading { level: 1 } => 8.0,
+        BlockKind::Heading { level: 2 } => 5.0,
+        _ => 3.0,
+    };
+
+    // 桌面左侧 Notion 标志性 `+` 与 `⋮⋮` 手柄：默认隐藏，鼠标悬停该块或打开块菜单时浮现
+    let mut row_el = row()
+        .key(format!("blk-row-{}", block.id))
+        .w_full()
+        .pl(indent_px)
+        .pt(row_pt)
+        .pb(2.0)
+        .gap(4.0);
+    if is_being_dragged {
+        row_el = row_el.opacity(0.42);
+    }
+
+    if !m.is_mobile() {
+        row_el = row_el.on_hover_change(move |st: &mut AppState, entered, _tx| {
+            if entered {
+                st.hovered_block_id = Some(bid_hover.clone());
+            } else if st.hovered_block_id.as_ref() == Some(&bid_hover) {
+                st.hovered_block_id = None;
+            }
+        });
+        let gutter = if show_handles {
+            row()
+                .w(42.0)
+                .pt(handle_pt)
+                .gap(2.0)
+                .shrink()
+                .child(
+                    el().key(format!("blk-plus-{}", block.id))
+                        .size(20.0, 24.0)
+                        .radius(radius::XS)
+                        .center()
+                        .hover(t.hover)
+                        .cursor(Cursor::Pointer)
+                        .help(s.locale.t("在下方插入块", "Add block below"))
+                        .on_press(move |st: &mut AppState| {
+                            st.insert_block_after(Some(&bid_add), BlockKind::Paragraph, "");
+                        })
+                        .child(ic(&icons::PLUS, sz::DESK_ITEM, t.ink_muted)),
+                )
+                .child(
+                    el().key(format!("blk-grip-{}", block.id))
+                        .size(20.0, 24.0)
+                        .radius(radius::XS)
+                        .center()
+                        .hover(t.hover)
+                        .cursor(if is_being_dragged {
+                            Cursor::Grabbing
+                        } else {
+                            Cursor::Grab
+                        })
+                        .help(s.locale.t(
+                            "拖拽排序，或点击打开块菜单",
+                            "Drag to reorder, or click for block menu",
+                        ))
+                        .drag_payload(BlockDragPayload { block_id: bid_drag })
+                        .drag_preview_label(preview_label)
+                        .on_payload_drag_start(move |st: &mut AppState, _p, _tx| {
+                            st.begin_block_drag(&bid_drag_start);
+                        })
+                        .on_payload_drag_end(|st: &mut AppState, _outcome, _tx| {
+                            st.end_block_drag();
+                        })
+                        .on_press(move |st: &mut AppState| {
+                            st.block_menu_id = if st.block_menu_id.as_ref() == Some(&bid_menu) {
+                                None
+                            } else {
+                                Some(bid_menu.clone())
+                            };
+                        })
+                        .child(ic(&icons::GRIP_VERTICAL, sz::DESK_ITEM, t.ink_muted)),
+                )
+        } else {
+            el().w(42.0).shrink()
+        };
+        row_el = row_el.child(gutter);
+    }
+
+    let body = render_block_body(s, block, item, typo, t, m);
+    let wiki_targets = if block.kind.is_text_editable() {
+        s.resolve_block_wikilinks(&block.content.plain_text())
+    } else {
+        Vec::new()
+    };
+    let body_slot = if wiki_targets.is_empty() {
+        el().grow(1.0).shrink().min_w(0.0).child(body)
+    } else {
+        let mut pills = row().w_full().pt(4.0).gap(6.0).center_y();
+        for (target_id, title) in wiki_targets {
+            let tid = target_id.clone();
+            pills = pills.child(
+                row()
+                    .key(format!("wlink-{}-{target_id}", block.id))
+                    .h(22.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(radius::SM)
+                    .fill(t.surface_subtle)
+                    .border(1.0, t.border)
+                    .hover(t.hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| st.open_page_from_sidebar(&tid))
+                    .child(text("↗").font(ui_ty::MICRO).color(t.blue))
+                    .child(text(title).font(ui_ty::MICRO).color(t.blue)),
+            );
+        }
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(body)
+            .child(pills)
+    };
+    let content_row = row_el.child(body_slot);
+
+    let mut wrapper = col()
+        .key(format!("blk-wrap-{}", block.id))
+        .w_full()
+        .accepts_payload(move |_st: &AppState, payload| {
+            payload
+                .downcast_ref::<BlockDragPayload>()
+                .is_some_and(|p| p.block_id != bid_accept)
+        })
+        .on_payload_hover(move |st: &mut AppState, hover, _tx| {
+            if hover.left() {
+                st.clear_block_drag_hover(&bid_drop_hover);
+            } else if let Some(pt) = hover.point() {
+                let placement = if pt.y < pt.h * 0.5 {
+                    DropPlacement::Before
+                } else {
+                    DropPlacement::After
+                };
+                st.update_block_drag_hover(&bid_drop_hover, placement);
+            }
+        })
+        .on_payload_drop_as(
+            move |st: &mut AppState, payload: &BlockDragPayload, pt, _tx| {
+                let placement = if pt.y < pt.h * 0.5 {
+                    DropPlacement::Before
+                } else {
+                    DropPlacement::After
+                };
+                let _ = st.reorder_block_by_drop(&payload.block_id, &bid_drop, placement);
+            },
+        );
+
+    let line_pl = indent_px + if m.is_mobile() { 0.0 } else { 46.0 };
+    if drop_line == Some(DropPlacement::Before) {
+        wrapper = wrapper.child(drop_indicator_line(line_pl, t));
+    }
+    wrapper = wrapper.child(content_row);
+    if drop_line == Some(DropPlacement::After) {
+        wrapper = wrapper.child(drop_indicator_line(line_pl, t));
+    }
+    wrapper
+}
+
+
+fn drop_indicator_line(left_pad: f32, t: &NotionTheme) -> El {
+    row()
+        .w_full()
+        .pl(left_pad)
+        .h(6.0)
+        .center_y()
+        .child(el().size(6.0, 6.0).radius(3.0).fill(t.blue).shrink())
+        .child(el().grow(1.0).h(2.5).radius(1.5).fill(t.blue))
+}
+
+
+fn render_block_body(
+    s: &AppState,
+    block: &Block,
+    item: &FlatBlockItem,
+    typo: &PageTypography,
+    t: &NotionTheme,
+    m: &LayoutMetrics,
+) -> El {
+    match &block.kind {
+        BlockKind::Divider => el()
+            .w_full()
+            .py(12.0)
+            .child(el().w_full().h(1.0).fill(t.divider)),
+
+        BlockKind::Heading { level } => {
+            let (style, ph) = match level {
+                1 => (typo.h1, s.locale.t("一级标题", "Heading 1")),
+                2 => (typo.h2, s.locale.t("二级标题", "Heading 2")),
+                _ => (typo.h3, s.locale.t("三级标题", "Heading 3")),
+            };
+            el().w_full()
+                .pb(2.0)
+                .child(block_text_input(s, &block.id, style, t.ink, ph, t))
+        }
+
+        BlockKind::BulletedList => row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                el().w(16.0)
+                    .pt(2.0)
+                    .center()
+                    .child(text("•").font(typo.body).color(t.ink)),
+            )
+            .child(el().grow(1.0).shrink().min_w(0.0).child(block_text_input(
+                s,
+                &block.id,
+                typo.body,
+                t.ink,
+                s.locale.t("列表项", "List item"),
+                t,
+            ))),
+
+        BlockKind::NumberedList => {
+            let num = format!("{}.", item.list_index.unwrap_or(1));
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    el().min_w(20.0)
+                        .pt(2.0)
+                        .child(text(num).font(typo.body).color(t.ink_secondary)),
+                )
+                .child(el().grow(1.0).shrink().min_w(0.0).child(block_text_input(
+                    s,
+                    &block.id,
+                    typo.body,
+                    t.ink,
+                    s.locale.t("列表项", "List item"),
+                    t,
+                )))
+        }
+
+        BlockKind::Todo { checked } => {
+            let checked = *checked;
+            let bid = block.id.clone();
+            let text_style = if checked { typo.body_strike } else { typo.body };
+            let text_color = if checked { t.ink_muted } else { t.ink };
+            row()
+                .w_full()
+                .gap(9.0)
+                .child(
+                    el().key(format!("todo-chk-{}", block.id))
+                        .mt(4.0)
+                        .size(16.0, 16.0)
+                        .radius(radius::XS)
+                        .center()
+                        .fill(if checked {
+                            t.blue
+                        } else {
+                            rune::Color::TRANSPARENT
+                        })
+                        .border(1.5, if checked { t.blue } else { t.border_strong })
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |st: &mut AppState| st.toggle_todo(&bid))
+                        .child(
+                            text(if checked { "✓" } else { "" })
+                                .font(ui_ty::MICRO)
+                                .color(t.ink_inverse),
+                        ),
+                )
+                .child(el().grow(1.0).shrink().min_w(0.0).child(block_text_input(
+                    s,
+                    &block.id,
+                    text_style,
+                    text_color,
+                    s.locale.t("待办事项", "To-do"),
+                    t,
+                )))
+        }
+
+        BlockKind::Toggle { collapsed } => {
+            let collapsed = *collapsed;
+            let bid = block.id.clone();
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    el().key(format!("tog-{}", block.id))
+                        .mt(3.0)
+                        .size(20.0, 20.0)
+                        .radius(radius::XS)
+                        .center()
+                        .hover(t.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |st: &mut AppState| st.toggle_collapse(&bid))
+                        .child(
+                            text(if collapsed { "▸" } else { "▾" })
+                                .font(ui_ty::BTN)
+                                .color(t.ink_secondary),
+                        ),
+                )
+                .child(el().grow(1.0).shrink().min_w(0.0).child(block_text_input(
+                    s,
+                    &block.id,
+                    typo.body,
+                    t.ink,
+                    s.locale.t("折叠标题", "Toggle"),
+                    t,
+                )))
+        }
+
+        BlockKind::Quote => row()
+            .w_full()
+            .my(4.0)
+            .pl(14.0)
+            .py(2.0)
+            .border_sides([0.0, 0.0, 0.0, 3.0], t.quote_bar)
+            .child(el().grow(1.0).shrink().min_w(0.0).child(block_text_input(
+                s,
+                &block.id,
+                typo.quote,
+                t.ink,
+                s.locale.t("输入引用内容", "Write a quote"),
+                t,
+            ))),
+
+        BlockKind::Callout { icon, color } => row()
+            .w_full()
+            .my(6.0)
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .radius(radius::MD)
+            .fill(t.callout_bg(color))
+            .child(text(icon.as_str()).font(typo.body).color(t.ink))
+            .child(el().grow(1.0).shrink().min_w(0.0).child(block_text_input(
+                s,
+                &block.id,
+                typo.body,
+                t.ink,
+                s.locale.t("输入提示内容...", "Write a callout..."),
+                t,
+            ))),
+
+        BlockKind::Code { language } => {
+            let lang_label = if language.is_empty() {
+                "plain text"
+            } else {
+                language.as_str()
+            };
+            col()
+                .w_full()
+                .my(6.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(6.0)
+                .radius(radius::MD)
+                .fill(t.code_bg)
+                .border(1.0, t.border)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(text(lang_label).font(ui_ty::CODE_LANG).color(t.ink_muted)),
+                )
+                .child(block_text_input_inner(
+                    s,
+                    &block.id,
+                    typo.code,
+                    t.ink,
+                    s.locale.t("// 输入代码...", "// Write code..."),
+                    t,
+                    false,
+                ))
+        }
+
+        BlockKind::SubPage { target_page_id } => {
+            let target_id = target_page_id.clone();
+            let title = s
+                .pages
+                .iter()
+                .find(|p| p.id == target_id)
+                .map(|p| p.title.as_str())
+                .unwrap_or_else(|| s.locale.t("子页面", "Subpage"));
+            row()
+                .w_full()
+                .py(4.0)
+                .px(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(radius::SM)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState| st.select_page(&target_id))
+                .child(text("📄").font(typo.body).color(t.ink_secondary))
+                .child(text(title).font(typo.body).color(t.blue))
+        }
+
+        BlockKind::InlineDatabase { database_id } => {
+            crate::view::database::inline_database_block_view(s, database_id, t, m)
+        }
+
+        BlockKind::Image { .. } => render_image_block(s, block, t, m),
+
+        BlockKind::SimpleTable { .. } => render_simple_table_block(s, block, t),
+
+        BlockKind::Math { .. } => render_math_block(s, block, typo, t),
+
+        BlockKind::Mermaid { .. } => render_mermaid_block(s, block, typo, t),
+
+        _ => block_text_input(
+            s,
+            &block.id,
+            typo.body,
+            t.ink,
+            s.locale.t(
+                "按 Space 唤起 AI，输入 / 插入块...",
+                "Press Space for AI, / for blocks...",
+            ),
+            t,
+        ),
+    }
+}
+
+
+fn block_text_input(
+    s: &AppState,
+    block_id: &Id,
+    style: rune::TextStyle,
+    color: rune::Color,
+    placeholder: &str,
+    t: &NotionTheme,
+) -> El {
+    block_text_input_inner(s, block_id, style, color, placeholder, t, true)
+}
+
+
+fn block_text_input_inner(
+    s: &AppState,
+    block_id: &Id,
+    style: rune::TextStyle,
+    color: rune::Color,
+    placeholder: &str,
+    t: &NotionTheme,
+    preview_inline_md: bool,
+) -> El {
+    let Some(edit) = s.block_edits.get(block_id) else {
+        return el();
+    };
+    let bid_edit = block_id.clone();
+    let bid_submit = block_id.clone();
+    let ph = if s.focused_block_id.as_ref() == Some(block_id) {
+        placeholder
+    } else {
+        ""
+    };
+
+    let mut input = text_input(edit, style)
+        .key(format!("blk-ed-{block_id}"))
+        .label(placeholder)
+        .placeholder(ph, t.ink_placeholder)
+        .color(color)
+        .w_full()
+        .py(2.0)
+        .on_edit_opt(move |st: &mut AppState| st.block_edits.get_mut(&bid_edit))
+        .on_submit(move |st: &mut AppState, _tx| st.split_block_on_enter(&bid_submit));
+
+    // 未聚焦时以行内富文本样式呈现并隐去 ** / * / ` 定界符，点击聚焦即恢复原文编辑
+    if preview_inline_md && !edit.focused && !edit.text.is_empty() {
+        let (spans, concealed) =
+            crate::view::markdown::inline_markdown_decorations(&edit.text, t);
+        if !spans.is_empty() {
+            input = input.spans(spans).conceal(concealed);
+        }
+    }
+    input
+}
+
