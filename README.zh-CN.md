@@ -17,6 +17,15 @@
 
 Runotion 是一款零 Electron、基于纯 Rust 与 GPU 渲染框架 [Rune](https://github.com/anomalyco/rune) 构建的个人知识与笔记工作台。所有页面、块、多视图数据库与 AI 对话均存储在本地单个 SQLite 数据库中，内置毫秒级 FTS5 全文检索、自托管增量同步服务、本地 MCP 接口，并原生支持本地大模型与云端 API。
 
+## 产品宣传片
+
+<div align="center">
+  <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">
+    <img src="docs/screenshots/en/launch-video-poster.png" alt="观看 Runotion 1080p60 产品宣传片" width="100%" />
+  </a>
+  <p><sub>▶ <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">观看 1080p60 带配乐完整宣传片（MP4, 4.7 MB）</a></sub></p>
+</div>
+
 ## 界面预览
 
 ### 桌面端（深炭暗色 + 嵌入式 AI 侧栏 / 纸白浅色）

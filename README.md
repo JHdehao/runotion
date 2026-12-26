@@ -17,6 +17,15 @@
 
 Runotion is a fast, zero-Electron personal workspace built with Rust and the GPU-accelerated [Rune](https://github.com/anomalyco/rune) UI engine. All pages, blocks, databases, and AI conversations live locally in a single SQLite file with full-text search, optional self-hosted incremental sync, a built-in MCP server, and BYOK / local LLM integration.
 
+## Launch Film
+
+<div align="center">
+  <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">
+    <img src="docs/screenshots/en/launch-video-poster.png" alt="Watch Runotion 1080p60 Launch Film" width="100%" />
+  </a>
+  <p><sub>▶ <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">Watch 1080p60 Launch Film with Sound (MP4, 4.7 MB)</a></sub></p>
+</div>
+
 ## Screenshots
 
 ### Desktop (Dark + Embedded AI Drawer & Light)
