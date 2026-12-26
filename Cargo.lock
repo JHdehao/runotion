@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "runotion-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ag-ui-core",
  "runotion-core",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "runotion-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rune",
  "runotion-agent",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "runotion-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "runotion-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "runotion-core",
  "serde",

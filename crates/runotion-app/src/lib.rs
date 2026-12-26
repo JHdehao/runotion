@@ -15,7 +15,7 @@ use crate::theme::ThemeMode;
 use rune::AppSpec;
 use std::path::PathBuf;
 
-/// 跨平台标准数据目录（iOS / macOS / Windows / Linux XDG）
+/// 跨平台标准数据目录（iOS / Android / macOS / Windows / Linux XDG）
 pub fn resolve_standard_data_dir() -> PathBuf {
     #[cfg(target_os = "ios")]
     {
@@ -23,6 +23,12 @@ pub fn resolve_standard_data_dir() -> PathBuf {
             .ok()
             .filter(|h| !h.trim().is_empty())
             .map(|h| PathBuf::from(h).join("Documents"))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    #[cfg(target_os = "android")]
+    {
+        rune::android::files_dir()
+            .map(|d| d.join("runotion"))
             .unwrap_or_else(|| PathBuf::from("."))
     }
     #[cfg(target_os = "macos")]
@@ -41,7 +47,12 @@ pub fn resolve_standard_data_dir() -> PathBuf {
             .map(|a| PathBuf::from(a).join("Runotion"))
             .unwrap_or_else(|| PathBuf::from("."))
     }
-    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "ios",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
             && !xdg.trim().is_empty()
@@ -729,6 +740,21 @@ pub fn build_app_spec() -> AppSpec<AppState> {
         view::root_view,
     )
 }
+
+#[cfg(target_os = "android")]
+pub fn start_android() {
+    let app = rune::App::new(build_app_spec());
+    let handle = app.handle();
+    app.init(move || {
+        let mut st = initial_state_from_env();
+        st.ai.attach_handle(handle.clone());
+        st
+    })
+    .run();
+}
+
+#[cfg(target_os = "android")]
+rune::android_main!(start_android);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing or new release tag to attach assets to (e.g. v0.1.0)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -13,62 +18,103 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
+  desktop-linux:
+    name: Linux (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            ext: ""
-          - os: macos-14
-            target: aarch64-apple-darwin
-            archive: tar.gz
-            ext: ""
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            ext: ".exe"
-
+            deb_arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux GUI dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libfontconfig1-dev libfreetype-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libdbus-1-dev
+            libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libdbus-1-dev \
+            python3-pil
 
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
         run: cargo build --release -p runotion-app --bin runotion-app -p runotion-sync --bin runotion-syncd
 
-      - name: Package (Unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
+      - name: Package tar.gz and .deb
         run: |
           STAGE="runotion-${{ matrix.target }}"
           mkdir -p "$STAGE"
-          cp "target/release/runotion-app" "$STAGE/runotion"
-          cp "target/release/runotion-syncd" "$STAGE/runotion-syncd"
+          cp target/release/runotion-app "$STAGE/runotion"
+          cp target/release/runotion-syncd "$STAGE/runotion-syncd"
           cp README.md LICENSE "$STAGE/"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
 
-      - name: Package (Windows)
-        if: matrix.archive == 'zip'
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ -n "${{ inputs.tag }}" ]]; then VER="${{ inputs.tag }}"; VER="${VER#v}"; fi
+          if [[ ! "$VER" =~ ^[0-9] ]]; then VER="0.1.0"; fi
+          DEB_DIR="deb-stage"
+          mkdir -p "$DEB_DIR/DEBIAN" "$DEB_DIR/usr/bin" \
+            "$DEB_DIR/usr/share/applications" \
+            "$DEB_DIR/usr/share/icons/hicolor/512x512/apps"
+          cp target/release/runotion-app "$DEB_DIR/usr/bin/runotion"
+          cp target/release/runotion-syncd "$DEB_DIR/usr/bin/runotion-syncd"
+          chmod 755 "$DEB_DIR/usr/bin/runotion" "$DEB_DIR/usr/bin/runotion-syncd"
+          python3 -c "from PIL import Image; Image.open('crates/runotion-app/assets/AppIcon-1024.png').resize((512,512), Image.Resampling.LANCZOS).save('$DEB_DIR/usr/share/icons/hicolor/512x512/apps/runotion.png')"
+          cat > "$DEB_DIR/usr/share/applications/runotion.desktop" <<'DESK'
+          [Desktop Entry]
+          Type=Application
+          Name=Runotion
+          Comment=Local-first, AI-native workspace in pure Rust
+          Exec=runotion
+          Icon=runotion
+          Terminal=false
+          Categories=Office;Utility;
+          DESK
+          cat > "$DEB_DIR/DEBIAN/control" <<CTRL
+          Package: runotion
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Maintainer: Runotion Contributors <https://github.com/JHdehao/runotion>
+          Description: Local-first, AI-native workspace written in pure Rust
+          CTRL
+          dpkg-deb --build "$DEB_DIR" "runotion-linux-${{ matrix.deb_arch }}.deb"
+
+      - name: Upload Release Assets
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          files: |
+            runotion-${{ matrix.target }}.tar.gz
+            runotion-linux-${{ matrix.deb_arch }}.deb
+
+  desktop-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p runotion-app --bin runotion-app -p runotion-sync --bin runotion-syncd
+
+      - name: Package zip
         shell: pwsh
         run: |
-          $stage = "runotion-${{ matrix.target }}"
+          $stage = "runotion-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/release/runotion-app.exe" "$stage/runotion.exe"
           Copy-Item "target/release/runotion-syncd.exe" "$stage/runotion-syncd.exe"
@@ -76,9 +122,204 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip" -Force
 
       - name: Upload Release Asset
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          files: runotion-x86_64-pc-windows-msvc.zip
+
+  apple-macos:
+    name: macOS (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            label: arm64
+          - target: x86_64-apple-darwin
+            label: x86_64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p runotion-app --bin runotion-app -p runotion-sync --bin runotion-syncd
+
+      - name: Package .app, .dmg, and .tar.gz
+        run: |
+          TARGET="${{ matrix.target }}"
+          LABEL="${{ matrix.label }}"
+          APP="Runotion.app"
+          rm -rf "$APP" dmg-stage "runotion-$TARGET"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/$TARGET/release/runotion-app" "$APP/Contents/MacOS/Runotion"
+          cp "target/$TARGET/release/runotion-syncd" "$APP/Contents/MacOS/runotion-syncd"
+          chmod +x "$APP/Contents/MacOS/Runotion" "$APP/Contents/MacOS/runotion-syncd"
+
+          # Generate macOS AppIcon.icns from AppIcon-1024.png
+          ICONSET="AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz crates/runotion-app/assets/AppIcon-1024.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z $sz2 $sz2 crates/runotion-app/assets/AppIcon-1024.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Runotion</string>
+            <key>CFBundleExecutable</key><string>Runotion</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundleIdentifier</key><string>dev.runotion.app</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Runotion</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.1</string>
+            <key>CFBundleVersion</key><string>2</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          codesign --force --deep --sign - "$APP" || true
+
+          mkdir -p dmg-stage
+          cp -R "$APP" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "Runotion" -srcfolder dmg-stage -ov -format UDZO "runotion-macos-${LABEL}.dmg"
+
+          STAGE="runotion-${TARGET}"
+          mkdir -p "$STAGE"
+          cp "target/$TARGET/release/runotion-app" "$STAGE/runotion"
+          cp "target/$TARGET/release/runotion-syncd" "$STAGE/runotion-syncd"
+          cp README.md LICENSE "$STAGE/"
+          tar -czf "${STAGE}.tar.gz" "$STAGE"
+
+      - name: Upload Release Assets
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
           files: |
+            runotion-macos-${{ matrix.label }}.dmg
             runotion-${{ matrix.target }}.tar.gz
-            runotion-${{ matrix.target }}.zip
+
+  mobile-ios:
+    name: iOS (arm64 .ipa)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build aarch64-apple-ios and package unsigned .ipa
+        run: |
+          SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export SDKROOT
+          export IPHONEOS_DEPLOYMENT_TARGET=16.0
+          export CC_aarch64_apple_ios="$(xcrun --sdk iphoneos -f clang)"
+          export AR_aarch64_apple_ios="$(xcrun --sdk iphoneos -f ar)"
+          export CFLAGS_aarch64_apple_ios="-arch arm64 -isysroot $SDKROOT -miphoneos-version-min=16.0"
+
+          cargo build --release --target aarch64-apple-ios -p runotion-app --bin runotion-app
+
+          STAGE="ios-stage"
+          APP="$STAGE/Payload/Runotion.app"
+          rm -rf "$STAGE"
+          mkdir -p "$APP"
+          cp target/aarch64-apple-ios/release/runotion-app "$APP/Runotion"
+          chmod +x "$APP/Runotion"
+          printf 'APPL????' > "$APP/PkgInfo"
+
+          sips -z 120 120 crates/runotion-app/assets/AppIcon-1024.png --out "$APP/AppIcon60x60@2x.png" >/dev/null
+          sips -z 180 180 crates/runotion-app/assets/AppIcon-1024.png --out "$APP/AppIcon60x60@3x.png" >/dev/null
+          sips -z 152 152 crates/runotion-app/assets/AppIcon-1024.png --out "$APP/AppIcon76x76@2x.png" >/dev/null
+          sips -z 167 167 crates/runotion-app/assets/AppIcon-1024.png --out "$APP/AppIcon83.5x83.5@2x.png" >/dev/null
+
+          cat > "$APP/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Runotion</string>
+            <key>CFBundleExecutable</key><string>Runotion</string>
+            <key>CFBundleIdentifier</key><string>dev.runotion.app</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Runotion</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.1</string>
+            <key>CFBundleVersion</key><string>2</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>MinimumOSVersion</key><string>16.0</string>
+            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
+            <key>UILaunchScreen</key><dict/>
+            <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+            <key>NSLocalNetworkUsageDescription</key><string>Runotion connects to your local sync server and LAN LLM endpoints.</string>
+            <key>CFBundleIcons</key>
+            <dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict></dict>
+            <key>CFBundleIcons~ipad</key>
+            <dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string><string>AppIcon83.5x83.5</string></array></dict></dict>
+          </dict>
+          </plist>
+          PLIST
+
+          (cd "$STAGE" && zip -qr "$GITHUB_WORKSPACE/runotion-ios-arm64.ipa" Payload)
+          ls -lh runotion-ios-arm64.ipa
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          files: runotion-ios-arm64.ipa
+
+  mobile-android:
+    name: Android (arm64-v8a .apk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kotlinc and Pillow
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil zip unzip
+          if ! command -v kotlinc >/dev/null 2>&1; then
+            KVER="2.1.10"
+            curl -sSL "https://github.com/JetBrains/kotlin/releases/download/v${KVER}/kotlin-compiler-${KVER}.zip" -o /tmp/kotlin.zip
+            sudo unzip -q /tmp/kotlin.zip -d /opt/kotlin
+            echo "/opt/kotlin/kotlinc/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Ensure Android SDK Build-Tools 35 and Platform 35
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" "platforms;android-35" >/dev/null || true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Android ARM64 APK
+        run: bash scripts/build-apk.sh arm64-v8a "$GITHUB_WORKSPACE/runotion-android-arm64.apk"
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+          files: runotion-android-arm64.apk
