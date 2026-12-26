@@ -19,12 +19,9 @@ Runotion 是一款零 Electron、基于纯 Rust 与 GPU 渲染框架 [Rune](http
 
 ## 产品宣传片
 
-<div align="center">
-  <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">
-    <img src="docs/screenshots/en/launch-video-poster.png" alt="观看 Runotion 1080p60 产品宣传片" width="100%" />
-  </a>
-  <p><sub>▶ <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">观看 1080p60 带配乐完整宣传片（MP4, 4.7 MB）</a></sub></p>
-</div>
+https://github.com/user-attachments/assets/f69a7a9a-c902-481d-9fe3-dbb1675ac748
+
+<sub>1080p60 带配乐完整版 · <a href="https://github.com/JHdehao/runotion/releases/download/v0.1.0/runotion-launch-1080p.mp4">直接下载 MP4（4.7 MB）</a></sub>
 
 ## 界面预览
 
