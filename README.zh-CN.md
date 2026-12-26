@@ -7,7 +7,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />
-    <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="AGPL-3.0 开源协议" />
     <img src="https://img.shields.io/badge/Local--First-SQLite%20WAL%20%2B%20FTS5-green" alt="SQLite WAL + FTS5" />
     <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-black" alt="MCP Ready" />
   </p>
@@ -152,4 +152,10 @@ Runotion 是一个独立的开源项目，与 Notion Labs, Inc. 没有任何隶�
 
 ## 开源协议
 
-MIT © [JHdehao](https://github.com/JHdehao) — 详见 [LICENSE](LICENSE)。
+Runotion 采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 开源协议，详见 [LICENSE](LICENSE)。
+
+- 任何二次修改或用于网络服务 / SaaS 部署的衍生版本均须遵循 AGPL-3.0 同步开源对应源代码；
+- 如需闭源商业集成、应用商店再分发或企业商业授权，请联系作者 [@JHdehao](https://github.com/JHdehao) 获取商业许可；
+- **Runotion** 名称与应用图标版权归项目作者所有。
+
+Copyright © 2026 [JHdehao](https://github.com/JHdehao)。

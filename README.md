@@ -7,7 +7,7 @@
   </p>
   <p>
     <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />
-    <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-AGPL--3.0-blue" alt="AGPL-3.0 License" />
     <img src="https://img.shields.io/badge/Local--First-SQLite%20WAL%20%2B%20FTS5-green" alt="SQLite WAL + FTS5" />
     <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-black" alt="MCP Ready" />
   </p>
@@ -160,4 +160,10 @@ Runotion is an independent open-source project and is not affiliated with, endor
 
 ## License
 
-MIT © [JHdehao](https://github.com/JHdehao) — see [LICENSE](LICENSE).
+Runotion is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
+
+- Modifications and network/SaaS deployments must remain open source under AGPL-3.0.
+- For closed-source commercial licensing or enterprise redistribution, please contact [@JHdehao](https://github.com/JHdehao).
+- The **Runotion** name and app icon remain the property of the project author.
+
+Copyright © 2026 [JHdehao](https://github.com/JHdehao).

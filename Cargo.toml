@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.1.1"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "A local-first, AI-native, Notion-style personal knowledge workspace built in pure Rust"
 repository = "https://github.com/JHdehao/runotion"
 readme = "README.md"
