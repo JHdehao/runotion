@@ -1,14 +1,81 @@
 //! 编辑器块操作、Markdown 快捷键、斜杠命令与内联 AI 状态流转
 
 use super::{AppState, InlineAiState, SLASH_COMMANDS, SlashCommand};
+use crate::i18n::Locale;
 use rune::TextEdit;
 use runotion_core::editor_ops::{
     compute_indent, compute_outdent, continuation_kind_on_enter, downgrade_kind_on_backspace,
     split_plain_at,
 };
+use runotion_core::import::parse_markdown_to_blocks;
 use runotion_core::{Block, BlockKind, Id, RichText, Store, TxSource, now_ms, position};
 
+/// 从 Markdown 文本中提取首个围栏代码块正文（供 AI 回复「复制代码」按钮使用）
+pub fn extract_first_code_block(markdown: &str) -> Option<String> {
+    let mut in_fence = false;
+    let mut buf = Vec::new();
+    for raw in markdown.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim_start().starts_with("```") {
+            if in_fence {
+                let code = buf.join("\n");
+                return (!code.trim().is_empty()).then_some(code);
+            }
+            in_fence = true;
+            continue;
+        }
+        if in_fence {
+            buf.push(line);
+        }
+    }
+    None
+}
+
 impl AppState {
+    /// 将 AI 助手的 Markdown 回复解析为结构化块插入当前页面（支持单步 `⌘Z` 撤销）
+    pub fn insert_markdown_reply_to_active_page(&mut self, markdown: &str) -> usize {
+        self.flush_edits_to_store();
+        let Some(page_id) = self.active_page_id.clone() else {
+            return 0;
+        };
+        let parsed = parse_markdown_to_blocks(markdown);
+        if parsed.is_empty() {
+            return 0;
+        }
+        let before = self.active_blocks.clone();
+        let mut anchor = self
+            .focused_block_id
+            .clone()
+            .filter(|fid| self.active_blocks.iter().any(|b| &b.id == fid))
+            .or_else(|| self.active_blocks.last().map(|b| b.id.clone()));
+
+        let mut inserted = 0usize;
+        for (kind, text) in parsed {
+            if let Ok(blk) = self.store.create_block(
+                &page_id,
+                None,
+                anchor.as_ref(),
+                kind,
+                RichText::from_plain(&text),
+            ) {
+                let mut edit = TextEdit::new(&text);
+                edit.set_single_line(false);
+                self.block_edits.insert(blk.id.clone(), edit);
+                anchor = Some(blk.id);
+                inserted += 1;
+            }
+        }
+        if inserted > 0 {
+            self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
+            self.push_blocks_tx("插入 AI 回复", &before, &self.active_blocks, TxSource::User);
+            self.promote_ephemeral_if_edited();
+            self.status_toast = Some(match self.locale {
+                Locale::ZhCn => format!("已将 AI 回复拆为 {inserted} 个块插入当前页（⌘Z 可撤销）"),
+                Locale::EnUs => format!("Inserted {inserted} block(s) into page (⌘Z to undo)"),
+            });
+        }
+        inserted
+    }
     /// Notion 经典 Enter 行为：按光标位置拆分当前块，空列表项先降级为普通段落
     pub fn split_block_on_enter(&mut self, block_id: &Id) {
         self.flush_edits_to_store();

@@ -1,6 +1,6 @@
 //! Runotion 客户端应用状态机：直连 `runotion-core` SQLite 事务层 + Notion 块编辑与 AI 三态状态
 
-mod blocks;
+pub mod blocks;
 pub mod database;
 pub mod drag_reorder;
 mod export_md;

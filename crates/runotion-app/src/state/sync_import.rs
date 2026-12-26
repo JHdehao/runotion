@@ -6,7 +6,7 @@ use rune::TextEdit;
 use runotion_core::{
     Store, import_markdown_text, import_path, instantiate_template, now_ms,
 };
-use runotion_sync::{SyncConfig, SyncSummary, sync_once};
+use runotion_sync::{SyncConfig, SyncSummary, sync_once_with_media};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -110,8 +110,10 @@ impl AppState {
             );
             let store = Arc::clone(&self.store);
             let mut cfg = self.sync_config.clone();
+            let media_dir = crate::resolve_standard_data_dir().join("media");
             let spawned = rune::task::spawn("runotion-sync", move || {
-                let result = sync_once(store.as_ref(), &mut cfg).map_err(|e| e.to_string());
+                let result = sync_once_with_media(store.as_ref(), &mut cfg, Some(&media_dir))
+                    .map_err(|e| e.to_string());
                 dispatch(Box::new(move |s: &mut AppState| {
                     s.apply_sync_result(cfg, result);
                 }));
@@ -122,8 +124,10 @@ impl AppState {
             }
         } else {
             // 无头测试 / 截图场景：同步执行并走同一归约链路
-            let result = sync_once(self.store.as_ref(), &mut self.sync_config)
-                .map_err(|e| e.to_string());
+            let media_dir = crate::resolve_standard_data_dir().join("media");
+            let result =
+                sync_once_with_media(self.store.as_ref(), &mut self.sync_config, Some(&media_dir))
+                    .map_err(|e| e.to_string());
             let cfg = self.sync_config.clone();
             self.apply_sync_result(cfg, result);
         }
@@ -143,14 +147,29 @@ impl AppState {
                     .list_pending_sync_ops(500)
                     .map_or(0, |v| v.len());
                 self.refresh_from_store();
+                self.preload_active_page_images();
                 self.last_sync_ms = Some(now_ms());
+                let media_suffix = if summary.media_uploaded + summary.media_downloaded > 0 {
+                    match self.locale {
+                        Locale::ZhCn => format!(
+                            "，图片 ↑{} ↓{}",
+                            summary.media_uploaded, summary.media_downloaded
+                        ),
+                        Locale::EnUs => format!(
+                            ", media ↑{} ↓{}",
+                            summary.media_uploaded, summary.media_downloaded
+                        ),
+                    }
+                } else {
+                    String::new()
+                };
                 let msg = match self.locale {
                     Locale::ZhCn => format!(
-                        "同步完成：推送 {} 条，拉取 {} 条（应用 {} 条）",
+                        "同步完成：推送 {} 条，拉取 {} 条（应用 {} 条）{media_suffix}",
                         summary.pushed, summary.pulled, summary.applied
                     ),
                     Locale::EnUs => format!(
-                        "Sync complete: pushed {}, pulled {} (applied {})",
+                        "Sync complete: pushed {}, pulled {} (applied {}){media_suffix}",
                         summary.pushed, summary.pulled, summary.applied
                     ),
                 };

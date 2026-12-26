@@ -33,7 +33,20 @@ fn main() {
         }
     };
 
-    let server = match SyncServer::spawn(store, SyncServerConfig { bind_addr, token }) {
+    let media_dir = db_path
+        .parent()
+        .map(|p| p.join("media"))
+        .unwrap_or_else(|| PathBuf::from("data/media"));
+    let _ = std::fs::create_dir_all(&media_dir);
+
+    let server = match SyncServer::spawn(
+        store,
+        SyncServerConfig {
+            bind_addr,
+            token,
+            media_dir: Some(media_dir),
+        },
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("启动 runotion-syncd 失败: {e}");

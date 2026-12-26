@@ -1,9 +1,13 @@
 //! 纯 Rust（ureq + rustls/ring）HLC 增量同步客户端与本地合并器（100% 兼容 iOS）
 
 use crate::protocol::{
-    PullRequest, PullResponse, PushRequest, PushResponse, SyncConfig, SyncSummary,
+    MediaListResponse, PullRequest, PullResponse, PushRequest, PushResponse, SyncConfig,
+    SyncSummary,
 };
-use runotion_core::{CoreError, Store, SyncOp, now_ms};
+use crate::server::is_safe_media_filename;
+use runotion_core::{BlockKind, CoreError, Store, SyncOp, now_ms};
+use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -64,8 +68,17 @@ fn entity_priority(entity_type: &str) -> u8 {
     }
 }
 
-/// 执行一轮完整双向同步：Push 本地待同步操作 → Pull 远端增量并 HLC 合并
+/// 执行一轮完整双向同步：Push 本地待同步操作 → Pull 远端增量并 HLC 合并（不含二进制媒体）
 pub fn sync_once(store: &dyn Store, config: &mut SyncConfig) -> SyncResult<SyncSummary> {
+    sync_once_with_media(store, config, None)
+}
+
+/// 执行完整双向同步（元数据 + 可选本地 `media/` 图片附件双向增量同步）
+pub fn sync_once_with_media(
+    store: &dyn Store,
+    config: &mut SyncConfig,
+    local_media_dir: Option<&Path>,
+) -> SyncResult<SyncSummary> {
     let base = config.endpoint.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
         return Err(SyncError::Config("同步服务器地址不能为空".into()));
@@ -142,8 +155,149 @@ pub fn sync_once(store: &dyn Store, config: &mut SyncConfig) -> SyncResult<SyncS
         }
     }
 
+    // 3. 可选图片媒体双向增量同步（若远端为旧版本不支持 `/v1/media/list`，优雅跳过）
+    if let Some(media_dir) = local_media_dir {
+        let (up, down) = sync_media_dir(store, config, media_dir)?;
+        summary.media_uploaded = up;
+        summary.media_downloaded = down;
+    }
+
     config.last_synced_at = now_ms();
     Ok(summary)
+}
+
+/// 双向同步工作区引用的本地 `media/<filename>` 图片附件，返回 `(uploaded, downloaded)`
+pub fn sync_media_dir(
+    store: &dyn Store,
+    config: &SyncConfig,
+    local_media_dir: &Path,
+) -> SyncResult<(usize, usize)> {
+    let base = config.endpoint.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Ok((0, 0));
+    }
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    // 收集工作区块中引用的所有 `media/<filename>`
+    let mut referenced: HashSet<String> = HashSet::new();
+    for p in store.list_all_active_pages()? {
+        for b in store.list_blocks(&p.id)? {
+            if let BlockKind::Image { url: Some(u), .. } = &b.kind
+                && let Some(fname) = u.trim().strip_prefix("media/")
+                && is_safe_media_filename(fname)
+            {
+                referenced.insert(fname.to_string());
+            }
+        }
+    }
+
+    // 查询远端已有的媒体清单（404 表示旧版同步服未启用媒体同步，静默兼容）
+    let mut list_req = agent.get(&format!("{base}/v1/media/list"));
+    if !config.token.trim().is_empty() {
+        list_req = list_req.header("Authorization", &format!("Bearer {}", config.token.trim()));
+    }
+    let mut list_resp = list_req
+        .call()
+        .map_err(|e| SyncError::Http(e.to_string()))?;
+    let list_status = list_resp.status().as_u16();
+    if list_status == 401 || list_status == 403 {
+        return Err(SyncError::Unauthorized);
+    }
+    if list_status == 404 {
+        return Ok((0, 0));
+    }
+    if !(200..300).contains(&list_status) {
+        return Err(SyncError::Http(format!("media list HTTP {list_status}")));
+    }
+    let list_body = list_resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| SyncError::Http(e.to_string()))?;
+    let remote_list: MediaListResponse = serde_json::from_str(&list_body)
+        .map_err(|e| SyncError::Protocol(format!("media list: {e}")))?;
+    let remote_set: HashSet<String> = remote_list
+        .files
+        .into_iter()
+        .filter(|f| is_safe_media_filename(f))
+        .collect();
+
+    let mut uploaded = 0usize;
+    let mut downloaded = 0usize;
+    let _ = std::fs::create_dir_all(local_media_dir);
+
+    // 1) 上传本地存在但远端缺失的媒体文件（扫描引用集 + 本地 media 目录）
+    let mut local_candidates = referenced.clone();
+    if let Ok(rd) = std::fs::read_dir(local_media_dir) {
+        for entry in rd.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && is_safe_media_filename(name)
+                && entry.path().is_file()
+            {
+                local_candidates.insert(name.to_string());
+            }
+        }
+    }
+    for name in &local_candidates {
+        if remote_set.contains(name) {
+            continue;
+        }
+        let local_path = local_media_dir.join(name);
+        if !local_path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&local_path) else {
+            continue;
+        };
+        let mut put_req = agent
+            .put(&format!("{base}/v1/media/{name}"))
+            .header("Content-Type", "application/octet-stream");
+        if !config.token.trim().is_empty() {
+            put_req = put_req.header("Authorization", &format!("Bearer {}", config.token.trim()));
+        }
+        let resp = put_req
+            .send(&bytes[..])
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+        let st = resp.status().as_u16();
+        if st == 401 || st == 403 {
+            return Err(SyncError::Unauthorized);
+        }
+        if (200..300).contains(&st) {
+            uploaded += 1;
+        }
+    }
+
+    // 2) 下载远端存在但本地缺失的媒体文件
+    let mut wanted_remote: HashSet<String> = remote_set;
+    wanted_remote.extend(referenced);
+    for name in wanted_remote {
+        let local_path = local_media_dir.join(&name);
+        if local_path.is_file() {
+            continue;
+        }
+        let mut get_req = agent.get(&format!("{base}/v1/media/{name}"));
+        if !config.token.trim().is_empty() {
+            get_req = get_req.header("Authorization", &format!("Bearer {}", config.token.trim()));
+        }
+        let mut resp = get_req
+            .call()
+            .map_err(|e| SyncError::Http(e.to_string()))?;
+        let st = resp.status().as_u16();
+        if st == 401 || st == 403 {
+            return Err(SyncError::Unauthorized);
+        }
+        if (200..300).contains(&st)
+            && let Ok(bytes) = resp.body_mut().read_to_vec()
+            && std::fs::write(&local_path, &bytes).is_ok()
+        {
+            downloaded += 1;
+        }
+    }
+
+    Ok((uploaded, downloaded))
 }
 
 fn post_json(agent: &ureq::Agent, url: &str, token: &str, body: &str) -> SyncResult<String> {

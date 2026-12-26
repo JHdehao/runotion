@@ -68,5 +68,12 @@ pub struct SyncSummary {
     pub pulled: usize,
     pub applied: usize,
     pub skipped: usize,
+    pub media_uploaded: usize,
+    pub media_downloaded: usize,
     pub cursor_hlc: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MediaListResponse {
+    pub files: Vec<String>,
 }
