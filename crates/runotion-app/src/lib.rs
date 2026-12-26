@@ -1839,4 +1839,102 @@ mod tests {
         assert!(rt.find(&format!("math-blk-{math_id}")).is_some());
         assert!(rt.find(&format!("mermaid-blk-{mermaid_id}")).is_some());
     }
+
+    #[test]
+    fn database_board_drag_filter_sort_persistence_and_col_type_cycle() {
+        use runotion_core::{DbViewType, PropertyType, PropertyValue};
+
+        let mut st = AppState::new_in_memory();
+        st.apply_template("projects_tasks");
+        let db_id = st.active_page_id.clone().unwrap();
+
+        // 1) 筛选与排序持久化：切换筛选与排序后切走页面再切回，状态自动恢复
+        st.cycle_db_filter();
+        st.toggle_db_sort();
+        let saved_filter = st.db_filter_status.clone();
+        let saved_sort = st.db_sort_asc;
+        assert!(saved_filter.is_some());
+        assert_eq!(saved_sort, Some(true));
+
+        let other_page = st
+            .pages
+            .iter()
+            .find(|p| p.id != db_id)
+            .unwrap()
+            .id
+            .clone();
+        st.select_page(&other_page);
+        st.select_page(&db_id);
+        assert_eq!(st.db_filter_status, saved_filter);
+        assert_eq!(st.db_sort_asc, saved_sort);
+
+        // 清除筛选后测试看板卡片跨列拖拽改状态
+        st.db_filter_status = None;
+        st.persist_active_db_view_config();
+        let board_vid = st
+            .db_views
+            .iter()
+            .find(|v| v.view_type == DbViewType::Board)
+            .unwrap()
+            .id
+            .clone();
+        st.select_db_view(&board_vid);
+        let row_id = st.db_query.as_ref().unwrap().rows[0].page.id.clone();
+        assert!(st.move_db_card_to_group(&db_id, &row_id, "已完成"));
+        let status_prop_id = st
+            .db_query
+            .as_ref()
+            .unwrap()
+            .properties
+            .iter()
+            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+            .unwrap()
+            .id
+            .clone();
+        let updated_val = st
+            .db_query
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .find(|r| r.page.id == row_id)
+            .and_then(|r| r.values.get(&status_prop_id));
+        assert!(matches!(
+            updated_val,
+            Some(PropertyValue::Status { value } | PropertyValue::Select { value }) if value == "已完成"
+        ));
+
+        // 2) 表头列类型循环切换持久化
+        let table_vid = st
+            .db_views
+            .iter()
+            .find(|v| v.view_type == DbViewType::Table)
+            .unwrap()
+            .id
+            .clone();
+        st.select_db_view(&table_vid);
+        let non_title_prop = st
+            .db_query
+            .as_ref()
+            .unwrap()
+            .properties
+            .iter()
+            .find(|p| p.prop_type != PropertyType::Title)
+            .unwrap()
+            .clone();
+        st.cycle_db_property_type(&db_id, &non_title_prop.id);
+        let after_prop = st
+            .db_query
+            .as_ref()
+            .unwrap()
+            .properties
+            .iter()
+            .find(|p| p.id == non_title_prop.id)
+            .unwrap();
+        assert_ne!(after_prop.prop_type, non_title_prop.prop_type);
+
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find(&format!("db-col-type-{}", non_title_prop.id)).is_some());
+    }
 }

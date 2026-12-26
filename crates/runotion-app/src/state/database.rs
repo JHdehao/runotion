@@ -1,6 +1,7 @@
 //! Phase 3：Notion 多视图数据库引擎与 Row Peek 侧边编辑状态
 
 use super::{AppState, PeekMode, RowPeekState};
+use crate::i18n::Locale;
 use rune::TextEdit;
 use runotion_core::{
     AiAutofillConfig, BlockKind, DbProperty, DbView, FilterGroup, FilterOp, FilterRule, Id,
@@ -8,6 +9,13 @@ use runotion_core::{
     Store, UpdatePagePatch, now_ms, position,
 };
 use std::collections::HashMap;
+
+/// 看板卡片跨列拖拽载荷
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbCardDragPayload {
+    pub database_id: Id,
+    pub row_id: Id,
+}
 
 impl AppState {
     pub fn create_new_database(&mut self, parent_id: Option<Id>) {
@@ -86,7 +94,71 @@ impl AppState {
 
     pub fn select_db_view(&mut self, view_id: &Id) {
         self.active_db_view_id = Some(view_id.clone());
+        self.sync_db_toolbar_from_active_view();
         self.reload_active_database();
+    }
+
+    /// 从当前视图持久化的 `DbViewConfig` 恢复筛选状态与排序方向
+    pub fn sync_db_toolbar_from_active_view(&mut self) {
+        let Some(cfg) = self.active_db_view().map(|v| v.config.clone()) else {
+            self.db_filter_status = None;
+            self.db_sort_asc = None;
+            return;
+        };
+        self.db_filter_status = cfg
+            .filter
+            .rules
+            .first()
+            .map(|r| r.value.clone())
+            .filter(|v| !v.is_empty());
+        self.db_sort_asc = cfg.sorts.first().map(|s| s.direction == SortDirection::Asc);
+    }
+
+    /// 将当前筛选状态与排序规则写回当前 `DbView` 并持久化到 SQLite
+    pub fn persist_active_db_view_config(&mut self) {
+        let Some(db_id) = self.active_page_id.clone() else {
+            return;
+        };
+        let Some(mut view) = self.active_db_view().cloned() else {
+            return;
+        };
+        let props = self.store.list_db_properties(&db_id).unwrap_or_default();
+        view.config.filter = if let Some(status_val) = &self.db_filter_status
+            && let Some(sp) = props
+                .iter()
+                .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+        {
+            FilterGroup {
+                rules: vec![FilterRule {
+                    property_id: sp.id.clone(),
+                    op: FilterOp::Equals,
+                    value: status_val.clone(),
+                }],
+                ..Default::default()
+            }
+        } else {
+            FilterGroup::default()
+        };
+        view.config.sorts = if let Some(asc) = self.db_sort_asc
+            && let Some(tp) = props.iter().find(|p| p.prop_type == PropertyType::Title)
+        {
+            vec![SortRule {
+                property_id: tp.id.clone(),
+                direction: if asc {
+                    SortDirection::Asc
+                } else {
+                    SortDirection::Desc
+                },
+            }]
+        } else {
+            Vec::new()
+        };
+        view.updated_at = now_ms();
+        if let Ok(saved) = self.store.upsert_db_view(&view)
+            && let Some(slot) = self.db_views.iter_mut().find(|v| v.id == saved.id)
+        {
+            *slot = saved;
+        }
     }
 
     pub fn cycle_db_filter(&mut self) {
@@ -110,6 +182,7 @@ impl AppState {
                 }
             };
         }
+        self.persist_active_db_view_config();
         self.reload_active_database();
     }
 
@@ -119,7 +192,116 @@ impl AppState {
             Some(true) => Some(false),
             Some(false) => None,
         };
+        self.persist_active_db_view_config();
         self.reload_active_database();
+    }
+
+    /// 看板拖拽生命周期与跨列改状态
+    pub fn begin_db_card_drag(&mut self, row_id: &Id) {
+        self.dragging_db_card_id = Some(row_id.clone());
+        self.db_board_hover_lane = None;
+    }
+
+    pub fn end_db_card_drag(&mut self) {
+        self.dragging_db_card_id = None;
+        self.db_board_hover_lane = None;
+    }
+
+    pub fn set_db_board_hover_lane(&mut self, group_key: &str) {
+        self.db_board_hover_lane = Some(group_key.to_string());
+    }
+
+    pub fn clear_db_board_hover_lane(&mut self, group_key: &str) {
+        if self.db_board_hover_lane.as_deref() == Some(group_key) {
+            self.db_board_hover_lane = None;
+        }
+    }
+
+    pub fn move_db_card_to_group(&mut self, db_id: &Id, row_id: &Id, group_key: &str) -> bool {
+        self.dragging_db_card_id = None;
+        self.db_board_hover_lane = None;
+        let props = self.store.list_db_properties(db_id).unwrap_or_default();
+        let Some(sp) = props
+            .iter()
+            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+        else {
+            return false;
+        };
+        let is_ungrouped = group_key.is_empty() || group_key == "未分组" || group_key == "No Status";
+        let next_val = if is_ungrouped {
+            PropertyValue::Empty
+        } else if sp.prop_type == PropertyType::Status {
+            PropertyValue::Status {
+                value: group_key.to_string(),
+            }
+        } else {
+            PropertyValue::Select {
+                value: group_key.to_string(),
+            }
+        };
+        if self.store.set_row_value(row_id, &sp.id, &next_val).is_ok() {
+            if self.active_page_id.as_ref() == Some(db_id) {
+                self.reload_active_database();
+            }
+            self.status_toast = Some(match self.locale {
+                Locale::ZhCn => format!("卡片已移至「{group_key}」"),
+                Locale::EnUs => format!("Moved card to \"{group_key}\""),
+            });
+            return true;
+        }
+        false
+    }
+
+    /// 表格视图表头点击列类型图标：循环切换非 Title 列属性类型并持久化
+    pub fn cycle_db_property_type(&mut self, db_id: &Id, prop_id: &Id) {
+        let props = self.store.list_db_properties(db_id).unwrap_or_default();
+        let Some(mut prop) = props.into_iter().find(|p| &p.id == prop_id) else {
+            return;
+        };
+        if prop.prop_type == PropertyType::Title {
+            return;
+        }
+        let next_type = match prop.prop_type {
+            PropertyType::Text => PropertyType::Number,
+            PropertyType::Number => PropertyType::Select,
+            PropertyType::Select => PropertyType::Status,
+            PropertyType::Status => PropertyType::Date,
+            PropertyType::Date => PropertyType::Checkbox,
+            PropertyType::Checkbox => PropertyType::Url,
+            _ => PropertyType::Text,
+        };
+        prop.prop_type = next_type;
+        if matches!(next_type, PropertyType::Select | PropertyType::Status)
+            && prop.config.options.is_empty()
+        {
+            prop.config.options = vec![
+                SelectOption {
+                    id: Id::new().to_string(),
+                    name: "待办".into(),
+                    color: "gray".into(),
+                },
+                SelectOption {
+                    id: Id::new().to_string(),
+                    name: "进行中".into(),
+                    color: "blue".into(),
+                },
+                SelectOption {
+                    id: Id::new().to_string(),
+                    name: "已完成".into(),
+                    color: "green".into(),
+                },
+            ];
+        }
+        prop.updated_at = now_ms();
+        if self.store.upsert_db_property(&prop).is_ok() {
+            if self.active_page_id.as_ref() == Some(db_id) {
+                self.reload_active_database();
+            }
+            self.status_toast = Some(match self.locale {
+                Locale::ZhCn => format!("列「{}」类型已切换为 {:?}", prop.name, next_type),
+                Locale::EnUs => format!("Column \"{}\" switched to {:?}", prop.name, next_type),
+            });
+        }
     }
 
     pub fn step_db_calendar_month(&mut self, delta: i32) {

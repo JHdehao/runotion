@@ -1,4 +1,16 @@
-//! `SqliteStore` 对 `Store` Trait 的完整实现（由 P1-2 任务单填充）
+//! `SqliteStore` 对 `Store` Trait 的完整实现
+
+mod fts_search;
+mod sync_apply;
+
+use fts_search::{
+    build_fts_query, delete_page_fts, insert_page_fts, rebuild_page_fts, refresh_block_fts,
+    search_fts, search_like,
+};
+use sync_apply::{
+    apply_remote_block, apply_remote_db_property, apply_remote_db_view, apply_remote_page,
+    apply_remote_row_value,
+};
 
 use crate::database::{
     AiAutofillConfig, DatabaseQueryResult, DbProperty, DbRow, DbView, DbViewConfig, DbViewType,
@@ -150,7 +162,7 @@ fn fetch_block(conn: &Connection, id: &Id) -> CoreResult<Block> {
     }
 }
 
-fn list_blocks_conn(conn: &Connection, page_id: &Id) -> CoreResult<Vec<Block>> {
+pub(super) fn list_blocks_conn(conn: &Connection, page_id: &Id) -> CoreResult<Vec<Block>> {
     let sql = format!("{BLOCK_SELECT} WHERE page_id = ?1 ORDER BY position ASC, id ASC");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![page_id.as_str()], raw_block)?;
@@ -185,7 +197,7 @@ fn query_pages_all(conn: &Connection, sql: &str) -> CoreResult<Vec<Page>> {
     Ok(out)
 }
 
-fn page_trashed(conn: &Connection, page_id: &Id) -> CoreResult<Option<bool>> {
+pub(super) fn page_trashed(conn: &Connection, page_id: &Id) -> CoreResult<Option<bool>> {
     let trashed_at: Option<Option<i64>> = conn
         .query_row(
             "SELECT trashed_at FROM pages WHERE id = ?1",
@@ -221,60 +233,7 @@ fn insert_sync_op(
     Ok(())
 }
 
-fn insert_page_fts(conn: &Connection, page_id: &Id, title: &str) -> CoreResult<()> {
-    conn.execute(
-        "INSERT INTO search_fts (page_id, block_id, title, body) VALUES (?1, '', ?2, '')",
-        params![page_id.as_str(), title],
-    )?;
-    Ok(())
-}
-
-fn delete_page_fts(conn: &Connection, page_id: &Id) -> CoreResult<()> {
-    conn.execute(
-        "DELETE FROM search_fts WHERE page_id = ?1",
-        params![page_id.as_str()],
-    )?;
-    Ok(())
-}
-
-fn refresh_block_fts(conn: &Connection, block: &Block, page_active: bool) -> CoreResult<()> {
-    conn.execute(
-        "DELETE FROM search_fts WHERE block_id = ?1",
-        params![block.id.as_str()],
-    )?;
-    if page_active {
-        conn.execute(
-            "INSERT INTO search_fts (page_id, block_id, title, body) VALUES (?1, ?2, '', ?3)",
-            params![
-                block.page_id.as_str(),
-                block.id.as_str(),
-                block.content.plain_text()
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-fn rebuild_page_fts(conn: &Connection, page: &Page) -> CoreResult<()> {
-    delete_page_fts(conn, &page.id)?;
-    if page.trashed_at.is_some() {
-        return Ok(());
-    }
-    insert_page_fts(conn, &page.id, &page.title)?;
-    for block in list_blocks_conn(conn, &page.id)? {
-        conn.execute(
-            "INSERT INTO search_fts (page_id, block_id, title, body) VALUES (?1, ?2, '', ?3)",
-            params![
-                block.page_id.as_str(),
-                block.id.as_str(),
-                block.content.plain_text()
-            ],
-        )?;
-    }
-    Ok(())
-}
-
-fn insert_block_row(conn: &Connection, block: &Block) -> CoreResult<()> {
+pub(super) fn insert_block_row(conn: &Connection, block: &Block) -> CoreResult<()> {
     let kind_json = serde_json::to_string(&block.kind)?;
     let content_json = serde_json::to_string(&block.content)?;
     let plain_text = block.content.plain_text();
@@ -304,7 +263,7 @@ fn insert_block_row(conn: &Connection, block: &Block) -> CoreResult<()> {
 }
 
 /// 写入块行 + 刷新 FTS + 记录 sync_op（不自行开启事务，供外层事务复用）
-fn write_block(conn: &Connection, block: &Block) -> CoreResult<()> {
+pub(super) fn write_block(conn: &Connection, block: &Block) -> CoreResult<()> {
     insert_block_row(conn, block)?;
     let page_active = page_trashed(conn, &block.page_id)? == Some(false);
     refresh_block_fts(conn, block, page_active)?;
@@ -363,172 +322,6 @@ fn descendant_block_ids(conn: &Connection, root: &Id) -> CoreResult<Vec<Id>> {
     let mut out = Vec::new();
     for row in rows {
         out.push(Id::from_raw(row?));
-    }
-    Ok(out)
-}
-
-fn build_fts_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split_whitespace()
-        .map(|token| token.replace('"', " "))
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-        .map(|token| format!("\"{token}\""))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" "))
-    }
-}
-
-fn like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('%');
-    for ch in raw.chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
-}
-
-fn make_snippet(text: &str) -> String {
-    const MAX_CHARS: usize = 160;
-    if text.chars().count() <= MAX_CHARS {
-        text.to_string()
-    } else {
-        let mut out: String = text.chars().take(MAX_CHARS).collect();
-        out.push('…');
-        out
-    }
-}
-
-fn search_fts(conn: &Connection, fts_query: &str, limit: usize) -> CoreResult<Vec<SearchHit>> {
-    let mut stmt = conn.prepare(
-        "SELECT search_fts.page_id, search_fts.block_id, search_fts.title, search_fts.body, \
-                p.kind, p.title, p.icon, bm25(search_fts) AS rank \
-         FROM search_fts JOIN pages p ON p.id = search_fts.page_id \
-         WHERE search_fts MATCH ?1 AND p.trashed_at IS NULL \
-         ORDER BY rank ASC LIMIT ?2",
-    )?;
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let rows = stmt.query_map(params![fts_query, limit_i64], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, Option<String>>(6)?,
-            row.get::<_, f64>(7)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (page_id, block_id, title_col, body_col, kind, title, icon, rank) = row?;
-        let Some(page_kind) = PageKind::parse(&kind) else {
-            continue;
-        };
-        let block_id = if block_id.is_empty() {
-            None
-        } else {
-            Some(Id::from_raw(block_id))
-        };
-        let snippet_src = if title_col.is_empty() {
-            body_col.as_str()
-        } else {
-            title_col.as_str()
-        };
-        out.push(SearchHit {
-            page_id: Id::from_raw(page_id),
-            block_id,
-            page_kind,
-            title,
-            icon,
-            snippet: make_snippet(snippet_src),
-            rank,
-        });
-    }
-    Ok(out)
-}
-
-fn search_like(conn: &Connection, query: &str, limit: usize) -> CoreResult<Vec<SearchHit>> {
-    let pattern = like_pattern(query);
-    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut out = Vec::new();
-
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.kind, p.title, p.icon FROM pages p \
-         WHERE p.trashed_at IS NULL AND p.title LIKE ?1 ESCAPE '\\' \
-         ORDER BY p.updated_at DESC, p.id ASC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![&pattern, limit_i64], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (page_id, kind, title, icon) = row?;
-        let Some(page_kind) = PageKind::parse(&kind) else {
-            continue;
-        };
-        let snippet = make_snippet(&title);
-        out.push(SearchHit {
-            page_id: Id::from_raw(page_id),
-            block_id: None,
-            page_kind,
-            title,
-            icon,
-            snippet,
-            rank: 0.0,
-        });
-        if out.len() >= limit {
-            return Ok(out);
-        }
-    }
-
-    let remaining = limit.saturating_sub(out.len());
-    if remaining == 0 {
-        return Ok(out);
-    }
-    let remaining_i64 = i64::try_from(remaining).unwrap_or(i64::MAX);
-    let mut stmt = conn.prepare(
-        "SELECT b.page_id, b.id, b.plain_text, p.kind, p.title, p.icon \
-         FROM blocks b JOIN pages p ON p.id = b.page_id \
-         WHERE p.trashed_at IS NULL AND b.plain_text LIKE ?1 ESCAPE '\\' \
-         ORDER BY p.updated_at DESC, b.page_id ASC, b.position ASC, b.id ASC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![&pattern, remaining_i64], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-        ))
-    })?;
-    for row in rows {
-        let (page_id, block_id, plain_text, kind, title, icon) = row?;
-        let Some(page_kind) = PageKind::parse(&kind) else {
-            continue;
-        };
-        out.push(SearchHit {
-            page_id: Id::from_raw(page_id),
-            block_id: Some(Id::from_raw(block_id)),
-            page_kind,
-            title,
-            icon,
-            snippet: make_snippet(&plain_text),
-            rank: 0.0,
-        });
     }
     Ok(out)
 }
@@ -2199,250 +1992,6 @@ fn list_db_rows_conn(conn: &Connection, database_id: &Id) -> CoreResult<Vec<DbRo
         out.push(DbRow { page, values });
     }
     Ok(out)
-}
-
-fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
-    let existing_hlc: Option<String> = conn
-        .query_row(
-            "SELECT hlc FROM pages WHERE id = ?1",
-            params![op.entity_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
-    }
-    match op.op_kind {
-        SyncOpKind::Delete => {
-            delete_page_fts(conn, &op.entity_id)?;
-            conn.execute(
-                "DELETE FROM pages WHERE id = ?1",
-                params![op.entity_id.as_str()],
-            )?;
-            Ok(true)
-        }
-        SyncOpKind::Upsert => {
-            let page: Page = serde_json::from_str(&op.payload_json)?;
-            let cover_json = match &page.cover {
-                Some(c) => Some(serde_json::to_string(c)?),
-                None => None,
-            };
-            let style_json = serde_json::to_string(&page.style)?;
-            // 若父页面尚未同步到本机，暂置 NULL 防止外键阻断，待后续同步补齐
-            let parent_id = match &page.parent_id {
-                Some(pid) => {
-                    let exists: Option<i64> = conn
-                        .query_row(
-                            "SELECT 1 FROM pages WHERE id = ?1",
-                            params![pid.as_str()],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    exists.map(|_| pid.as_str())
-                }
-                None => None,
-            };
-            conn.execute(
-                "INSERT INTO pages (id, parent_id, kind, title, icon, cover_json, style_json, \
-                 position, is_favorite, trashed_at, created_at, updated_at, hlc) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
-                 ON CONFLICT(id) DO UPDATE SET \
-                 parent_id = COALESCE(excluded.parent_id, pages.parent_id), \
-                 kind = excluded.kind, title = excluded.title, icon = excluded.icon, \
-                 cover_json = excluded.cover_json, style_json = excluded.style_json, \
-                 position = excluded.position, is_favorite = excluded.is_favorite, \
-                 trashed_at = excluded.trashed_at, updated_at = excluded.updated_at, hlc = excluded.hlc",
-                params![
-                    page.id.as_str(),
-                    parent_id,
-                    page.kind.as_str(),
-                    page.title,
-                    page.icon,
-                    cover_json,
-                    style_json,
-                    page.position,
-                    if page.is_favorite { 1_i64 } else { 0_i64 },
-                    page.trashed_at,
-                    page.created_at,
-                    page.updated_at,
-                    page.hlc
-                ],
-            )?;
-            rebuild_page_fts(conn, &page)?;
-            Ok(true)
-        }
-    }
-}
-
-fn apply_remote_block(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
-    let existing_hlc: Option<String> = conn
-        .query_row(
-            "SELECT hlc FROM blocks WHERE id = ?1",
-            params![op.entity_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
-    }
-    match op.op_kind {
-        SyncOpKind::Delete => {
-            conn.execute(
-                "DELETE FROM search_fts WHERE block_id = ?1",
-                params![op.entity_id.as_str()],
-            )?;
-            conn.execute(
-                "DELETE FROM blocks WHERE id = ?1",
-                params![op.entity_id.as_str()],
-            )?;
-            Ok(true)
-        }
-        SyncOpKind::Upsert => {
-            let block: Block = serde_json::from_str(&op.payload_json)?;
-            let page_exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM pages WHERE id = ?1",
-                    params![block.page_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if page_exists.is_none() {
-                return Ok(false);
-            }
-            insert_block_row(conn, &block)?;
-            let page_active = page_trashed(conn, &block.page_id)? == Some(false);
-            refresh_block_fts(conn, &block, page_active)?;
-            Ok(true)
-        }
-    }
-}
-
-fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
-    let existing_hlc: Option<String> = conn
-        .query_row(
-            "SELECT hlc FROM db_properties WHERE id = ?1",
-            params![op.entity_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
-    }
-    match op.op_kind {
-        SyncOpKind::Delete => {
-            conn.execute(
-                "DELETE FROM db_properties WHERE id = ?1",
-                params![op.entity_id.as_str()],
-            )?;
-            Ok(true)
-        }
-        SyncOpKind::Upsert => {
-            let prop: DbProperty = serde_json::from_str(&op.payload_json)?;
-            let cfg = serde_json::to_string(&prop.config)?;
-            let ai = prop
-                .ai_autofill
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
-            conn.execute(
-                "INSERT INTO db_properties (id, database_id, name, prop_type, config_json, ai_autofill_json, position, updated_at, hlc) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-                 ON CONFLICT(id) DO UPDATE SET \
-                 name = excluded.name, prop_type = excluded.prop_type, config_json = excluded.config_json, \
-                 ai_autofill_json = excluded.ai_autofill_json, position = excluded.position, \
-                 updated_at = excluded.updated_at, hlc = excluded.hlc",
-                params![
-                    prop.id.as_str(),
-                    prop.database_id.as_str(),
-                    prop.name,
-                    prop.prop_type.as_str(),
-                    cfg,
-                    ai,
-                    prop.position,
-                    prop.updated_at,
-                    prop.hlc
-                ],
-            )?;
-            Ok(true)
-        }
-    }
-}
-
-fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
-    let existing_hlc: Option<String> = conn
-        .query_row(
-            "SELECT hlc FROM db_views WHERE id = ?1",
-            params![op.entity_id.as_str()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
-    }
-    match op.op_kind {
-        SyncOpKind::Delete => {
-            conn.execute(
-                "DELETE FROM db_views WHERE id = ?1",
-                params![op.entity_id.as_str()],
-            )?;
-            Ok(true)
-        }
-        SyncOpKind::Upsert => {
-            let view: DbView = serde_json::from_str(&op.payload_json)?;
-            let cfg = serde_json::to_string(&view.config)?;
-            conn.execute(
-                "INSERT INTO db_views (id, database_id, name, view_type, config_json, position, updated_at, hlc) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                 ON CONFLICT(id) DO UPDATE SET \
-                 name = excluded.name, view_type = excluded.view_type, config_json = excluded.config_json, \
-                 position = excluded.position, updated_at = excluded.updated_at, hlc = excluded.hlc",
-                params![
-                    view.id.as_str(),
-                    view.database_id.as_str(),
-                    view.name,
-                    view.view_type.as_str(),
-                    cfg,
-                    view.position,
-                    view.updated_at,
-                    view.hlc
-                ],
-            )?;
-            Ok(true)
-        }
-    }
-}
-
-fn apply_remote_row_value(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
-    let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
-    let Some(row_id) = v.get("row_id").and_then(|x| x.as_str()) else {
-        return Ok(false);
-    };
-    let Some(prop_id) = v.get("property_id").and_then(|x| x.as_str()) else {
-        return Ok(false);
-    };
-    let existing_hlc: Option<String> = conn
-        .query_row(
-            "SELECT hlc FROM row_values WHERE row_id = ?1 AND property_id = ?2",
-            params![row_id, prop_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
-    }
-    let val_json = serde_json::to_string(v.get("value").unwrap_or(&serde_json::Value::Null))?;
-    let updated_at = v
-        .get("updated_at")
-        .and_then(|x| x.as_i64())
-        .unwrap_or(op.created_at);
-    conn.execute(
-        "INSERT INTO row_values (row_id, property_id, value_json, updated_at, hlc) \
-         VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT(row_id, property_id) DO UPDATE SET \
-         value_json = excluded.value_json, updated_at = excluded.updated_at, hlc = excluded.hlc",
-        params![row_id, prop_id, val_json, updated_at, op.hlc],
-    )?;
-    Ok(true)
 }
 
 #[cfg(test)]

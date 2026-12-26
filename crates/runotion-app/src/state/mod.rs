@@ -1,7 +1,7 @@
 //! Runotion 客户端应用状态机：直连 `runotion-core` SQLite 事务层 + Notion 块编辑与 AI 三态状态
 
 mod blocks;
-mod database;
+pub mod database;
 pub mod drag_reorder;
 mod export_md;
 pub mod keychain;
@@ -519,6 +519,8 @@ pub struct AppState {
     pub db_cal_month: u32,
     pub db_add_prop_open: bool,
     pub db_new_prop_name: TextEdit,
+    pub dragging_db_card_id: Option<Id>,
+    pub db_board_hover_lane: Option<String>,
     pub row_peek: Option<RowPeekState>,
 
     // Phase 4：模板库、导入与多端 Tailscale 同步
@@ -736,6 +738,8 @@ impl AppState {
             db_cal_month: 12,
             db_add_prop_open: false,
             db_new_prop_name: TextEdit::new(""),
+            dragging_db_card_id: None,
+            db_board_hover_lane: None,
             row_peek: None,
             templates_open: false,
             import_sync_open: false,
@@ -1299,6 +1303,7 @@ impl AppState {
             self.db_sort_asc = None;
             self.db_views = self.store.list_db_views(page_id).unwrap_or_default();
             self.active_db_view_id = self.db_views.first().map(|v| v.id.clone());
+            self.sync_db_toolbar_from_active_view();
             self.reload_active_database();
             return;
         }
