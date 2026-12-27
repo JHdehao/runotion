@@ -71,20 +71,11 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
         }
     }
 
-    // 编辑器块级/菜单按键共用的浮层与焦点守卫
+    // 编辑器块级/菜单按键共用的浮层与焦点守卫（与下方 Esc 阶梯保持同一份浮层清单）
     let modal_or_ai_focused = st.ai_input.focused
         || st.title_edit.focused
         || st.inline_ai.is_some()
-        || st.ai_settings_open
-        || st.ai_model_picker_open
-        || st.settings_open
-        || st.sidebar_custom_open
-        || st.page_menu.is_some()
-        || st.page_peek.is_some()
-        || st.import_sync_open
-        || st.templates_open
-        || st.history_open
-        || st.row_peek.is_some();
+        || has_blocking_overlay(st);
     // 菜单归属块失去编辑焦点或弹窗/AI 输入聚焦时，菜单视为过期并清理，避免吞键或误操作旧块
     let wiki_owned = !modal_or_ai_focused
         && st
@@ -222,8 +213,7 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
             return true;
         }
         if st.inline_ai.is_some() {
-            st.stop_ai();
-            st.inline_ai = None;
+            close_inline_ai_session(st);
             return true;
         }
         if st.block_menu_id.is_some() {
@@ -304,6 +294,45 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
     }
 
     false
+}
+
+/// 模态浮层/抽屉/弹窗打开时，块级快捷键必须让位（Esc 阶梯逐层关闭的层级与此清单保持一致）
+fn has_blocking_overlay(st: &AppState) -> bool {
+    st.palette_open
+        || st.settings_open
+        || st.sidebar_custom_open
+        || st.page_menu.is_some()
+        || st.page_peek.is_some()
+        || st.import_sync_open
+        || st.templates_open
+        || st.history_open
+        || st.row_peek.is_some()
+        || st.ai_settings_open
+        || st.ai_model_picker_open
+        || st.trash_open
+        || st.toc_open
+        || st.style_popover_open
+        || st.block_menu_id.is_some()
+        || st.ai_threads_drawer_open
+        || st.mobile_drawer_open
+        || st.db_add_prop_open
+        || st.db_search.focused
+}
+
+/// 同步收尾当前活跃的 Inline AI 运行并关闭内联命令条：
+/// 仅调用 `stop_ai()` 会留下仍登记的旧运行，下一次 Inline 请求启动时其收尾回调会污染新会话状态。
+pub(super) fn close_inline_ai_session(st: &mut AppState) {
+    st.stop_ai();
+    if let Some(seq) = st
+        .ai
+        .active
+        .as_ref()
+        .filter(|run| matches!(run.target, crate::ai_bridge::RunTarget::Inline))
+        .map(|run| run.seq)
+    {
+        st.finish_ai_run(seq, Err("已停止生成".to_string()));
+    }
+    st.inline_ai = None;
 }
 
 fn menu_block_focused(st: &AppState, block_id: &runotion_core::Id) -> bool {

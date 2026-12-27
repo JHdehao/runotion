@@ -6,7 +6,7 @@ use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text};
 use runotion_core::{Id, Page};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Notion 个人主页（桌面：简洁欢迎总览；移动端：Notion iOS 1:1 全屏工作区主屏，含最近卡片、收藏与完整页面树）
 pub fn home_view(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, system_dark: bool) -> El {
@@ -439,22 +439,42 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
                 ),
         );
         if !collapsed {
+            let page_ids: HashSet<&str> = s.pages.iter().map(|p| p.id.as_str()).collect();
             let mut children_by_parent: HashMap<Option<Id>, Vec<&Page>> = HashMap::new();
             for p in &s.pages {
-                children_by_parent
-                    .entry(p.parent_id.clone())
-                    .or_default()
-                    .push(p);
+                // 父页面不存在（悬空引用）的页面提升为根节点，避免从移动端目录消失
+                let key = p
+                    .parent_id
+                    .as_ref()
+                    .filter(|pid| page_ids.contains(pid.as_str()))
+                    .cloned();
+                children_by_parent.entry(key).or_default().push(p);
             }
             let mut tree_rows: Vec<El> = Vec::new();
+            let mut visited: HashSet<Id> = HashSet::new();
+            let roots = children_by_parent.get(&None).cloned().unwrap_or_default();
             collect_mobile_page_tree(
                 s,
                 &children_by_parent,
-                None,
-                0,
+                &roots,
                 t,
                 &mut tree_rows,
+                &mut visited,
             );
+            // 父链成环的页面从根不可达，按现有顺序补作根节点兜底渲染，避免静默消失
+            for p in &s.pages {
+                if visited.contains(&p.id) {
+                    continue;
+                }
+                collect_mobile_page_tree(
+                    s,
+                    &children_by_parent,
+                    &[p],
+                    t,
+                    &mut tree_rows,
+                    &mut visited,
+                );
+            }
             let mut card = col()
                 .w_full()
                 .radius(radius::LG)
@@ -541,36 +561,37 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
 }
 
 
-fn collect_mobile_page_tree(
+/// 迭代式展开移动端页面树：显式栈避免深链递归爆栈，visited 拦截环形父子引用防无限展开
+fn collect_mobile_page_tree<'a>(
     s: &AppState,
-    children_by_parent: &HashMap<Option<Id>, Vec<&Page>>,
-    parent: Option<&Id>,
-    depth: usize,
+    children_by_parent: &HashMap<Option<Id>, Vec<&'a Page>>,
+    roots: &[&'a Page],
     t: &NotionTheme,
     out: &mut Vec<El>,
+    visited: &mut HashSet<Id>,
 ) {
-    let key = parent.cloned();
-    let Some(children) = children_by_parent.get(&key) else {
-        return;
-    };
-    for p in children {
+    let mut stack: Vec<(&'a Page, usize)> = roots.iter().rev().map(|p| (*p, 0)).collect();
+    while let Some((p, depth)) = stack.pop() {
+        if !visited.insert(p.id.clone()) {
+            continue;
+        }
         let has_kids = children_by_parent
             .get(&Some(p.id.clone()))
-            .is_some_and(|v| !v.is_empty());
+            .is_some_and(|v| v.iter().any(|c| !visited.contains(&c.id)));
         let expanded = s.expanded_pages.contains(&p.id);
         let top_div = !out.is_empty();
         out.push(mobile_page_list_row(
             s, p, depth, has_kids, expanded, top_div, "mob-tree", t,
         ));
-        if has_kids && expanded {
-            collect_mobile_page_tree(
-                s,
-                children_by_parent,
-                Some(&p.id),
-                depth + 1,
-                t,
-                out,
-            );
+        if has_kids
+            && expanded
+            && let Some(kids) = children_by_parent.get(&Some(p.id.clone()))
+        {
+            for kid in kids.iter().rev() {
+                if !visited.contains(&kid.id) {
+                    stack.push((*kid, depth + 1));
+                }
+            }
         }
     }
 }
@@ -596,7 +617,9 @@ fn mobile_page_list_row(
     } else {
         page.title.as_str()
     };
-    let indent = 14.0 + (depth as f32) * 18.0;
+    // 深层树缩进上限，避免行内容被推出卡片宽度
+    const MAX_INDENT_DEPTH: usize = 6;
+    let indent = 14.0 + (depth.min(MAX_INDENT_DEPTH) as f32) * 18.0;
 
     let mut r = row()
         .key(format!("{key_prefix}-{}", page.id))

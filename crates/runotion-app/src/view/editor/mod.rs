@@ -17,10 +17,7 @@ use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
 use blocks::render_block_row;
 use header::{empty_workspace_view, small_ghost_action, top_breadcrumb_bar};
-use menus::{
-    block_action_menu, inline_ai_bar, mobile_editor_accessory_bar, slash_menu_popover,
-    wikilink_menu_popover,
-};
+use menus::mobile_editor_accessory_bar;
 use rune::{
     Cursor, El, FileDialogOptions, ScrollSpec, SurfaceFit, Tx, col, el, row, text, text_input,
 };
@@ -226,42 +223,6 @@ pub fn page_workspace_view(
         }
         if let Some(block) = block_by_id.get(&item.block_id) {
             blocks_col = blocks_col.child(render_block_row(s, block, item, &typo, t, m));
-
-            // 若当前块激活了 Inline AI，在块正下方嵌入 Notion 紫光内联命令条与 Diff 预览（与正文左缘齐平）
-            if let Some(ai) = &s.inline_ai
-                && ai.anchor_block_id == block.id
-            {
-                blocks_col = blocks_col.child(
-                    el().w_full()
-                        .pl(gutter_pl)
-                        .child(inline_ai_bar(ai, t, s.locale)),
-                );
-            }
-
-            // 若当前块激活了 `/` 斜杠菜单，紧贴下方渲染 Notion 分类命令浮层
-            if let Some(slash) = &s.slash_menu
-                && slash.block_id == block.id
-            {
-                blocks_col =
-                    blocks_col.child(el().w_full().pl(gutter_pl).child(slash_menu_popover(s, t)));
-            }
-
-            // 若当前块激活了 `[[` 双向链接自动补全浮层
-            if let Some(wiki) = &s.wikilink_menu
-                && wiki.block_id == block.id
-            {
-                blocks_col = blocks_col
-                    .child(el().w_full().pl(gutter_pl).child(wikilink_menu_popover(s, t)));
-            }
-
-            // 若当前块激活了块菜单（点 `⋮⋮`）
-            if s.block_menu_id.as_ref() == Some(&block.id) {
-                blocks_col = blocks_col.child(
-                    el().w_full()
-                        .pl(gutter_pl)
-                        .child(block_action_menu(&block.id, t, s.locale)),
-                );
-            }
         }
     }
 
@@ -272,10 +233,20 @@ pub fn page_workspace_view(
             .h(120.0)
             .cursor(Cursor::Text)
             .on_press(|st: &mut AppState| {
-                let last_id = st.active_blocks.last().map(|b| b.id.clone());
-                let last_empty = st.active_blocks.last().is_some_and(|b| {
-                    b.content.is_empty() && matches!(b.kind, BlockKind::Paragraph)
-                });
+                // 以实际渲染列表为准（排除折叠隐藏与双栏容器内部块），避免新块落入不可见位置
+                let flat = st.visible_flat_blocks();
+                let owned = blocks::collect_column_descendant_ids(&st.active_blocks);
+                let last_id = flat
+                    .iter()
+                    .rev()
+                    .find(|it| !owned.contains(&it.block_id))
+                    .map(|it| it.block_id.clone());
+                let last_empty = last_id
+                    .as_ref()
+                    .and_then(|id| st.active_blocks.iter().find(|b| &b.id == id))
+                    .is_some_and(|b| {
+                        b.content.is_empty() && matches!(b.kind, BlockKind::Paragraph)
+                    });
                 if !last_empty {
                     st.insert_block_after(last_id.as_ref(), BlockKind::Paragraph, "");
                 } else if let Some(lid) = last_id

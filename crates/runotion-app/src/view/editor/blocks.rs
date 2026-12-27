@@ -1,6 +1,9 @@
 //! 编辑器逐块渲染与拖拽排序交互（桌面手柄、蓝线落点、块正文分发）
 
 use super::image::render_image_block;
+use super::menus::{
+    block_action_menu, inline_ai_bar, slash_menu_popover, wikilink_menu_popover,
+};
 use super::rich_blocks::{
     render_file_block, render_math_block, render_mermaid_block, render_simple_table_block,
     render_toc_block,
@@ -15,29 +18,58 @@ use runotion_core::editor_ops::{DropPlacement, FlatBlockItem};
 use runotion_core::{Block, BlockKind, Id};
 use std::collections::{HashMap, HashSet};
 
-/// 收集属于 `BlockKind::ColumnList` 内部的子孙块 ID（由双栏容器直接渲染，主列表跳过防重复）
+/// 收集 `start_parent` 沿 parent 链向上的全部祖先（带环保护）
+fn ancestor_ids(parent_of: &HashMap<&Id, &Id>, start_parent: Option<&Id>) -> HashSet<Id> {
+    let mut ancestors = HashSet::new();
+    let mut cur = start_parent.cloned();
+    while let Some(id) = cur {
+        if !ancestors.insert(id.clone()) {
+            break;
+        }
+        cur = parent_of.get(&id).map(|p| (*p).clone());
+    }
+    ancestors
+}
+
+/// 收集属于 `BlockKind::ColumnList` 双栏容器实际渲染的块 ID（主列表跳过防重复）。
+/// 仅认列为根的子树（ColumnList 的直接非 Column 子块不被任何列渲染，留给主列表兜底），
+/// 且遇到 parent 链环上的祖先立即停止，避免把环上节点全部吞掉而绕过 flatten 的孤儿兜底。
 pub(super) fn collect_column_descendant_ids(blocks: &[Block]) -> HashSet<Id> {
-    // 单次线性构建 parent -> children 索引，再 BFS 收集，避免每个弹出节点都全表扫描
-    let mut children_by_parent: HashMap<&Id, Vec<Id>> = HashMap::new();
+    let mut children_by_parent: HashMap<&Id, Vec<&Block>> = HashMap::new();
+    let mut parent_of: HashMap<&Id, &Id> = HashMap::new();
     for b in blocks {
         if let Some(parent) = &b.parent_block_id {
-            children_by_parent
-                .entry(parent)
-                .or_default()
-                .push(b.id.clone());
+            children_by_parent.entry(parent).or_default().push(b);
+            parent_of.insert(&b.id, parent);
         }
     }
     let mut owned = HashSet::new();
-    let mut queue: Vec<Id> = blocks
+    for list in blocks
         .iter()
         .filter(|b| matches!(b.kind, BlockKind::ColumnList))
-        .map(|b| b.id.clone())
-        .collect();
-    while let Some(pid) = queue.pop() {
-        if let Some(kids) = children_by_parent.get(&pid) {
-            for kid in kids {
-                if owned.insert(kid.clone()) {
-                    queue.push(kid.clone());
+    {
+        let Some(kids) = children_by_parent.get(&list.id) else {
+            continue;
+        };
+        for col in kids
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Column { .. }))
+        {
+            owned.insert(col.id.clone());
+            let ancestors = ancestor_ids(&parent_of, col.parent_block_id.as_ref());
+            let mut seen: HashSet<Id> = HashSet::new();
+            seen.insert(col.id.clone());
+            let mut stack = vec![col.id.clone()];
+            while let Some(pid) = stack.pop() {
+                let Some(desc) = children_by_parent.get(&pid) else {
+                    continue;
+                };
+                for kid in desc {
+                    if ancestors.contains(&kid.id) || !seen.insert(kid.id.clone()) {
+                        continue;
+                    }
+                    owned.insert(kid.id.clone());
+                    stack.push(kid.id.clone());
                 }
             }
         }
@@ -287,6 +319,34 @@ pub(super) fn render_block_row(
     wrapper = wrapper.child(content_row);
     if drop_line == Some(DropPlacement::After) {
         wrapper = wrapper.child(drop_indicator_line(line_pl, t));
+    }
+
+    // 块级浮层（Inline AI / 斜杠 / 双向链接 / 块菜单）内联渲染，主列表与双栏内子块共用同一路径
+    let overlay_pl = indent_px + if m.is_mobile() { 0.0 } else { 46.0 };
+    if let Some(ai) = &s.inline_ai
+        && ai.anchor_block_id == block.id
+    {
+        wrapper = wrapper
+            .child(el().w_full().pl(overlay_pl).child(inline_ai_bar(ai, t, s.locale)));
+    }
+    if let Some(slash) = &s.slash_menu
+        && slash.block_id == block.id
+    {
+        wrapper = wrapper
+            .child(el().w_full().pl(overlay_pl).child(slash_menu_popover(s, t)));
+    }
+    if let Some(wiki) = &s.wikilink_menu
+        && wiki.block_id == block.id
+    {
+        wrapper = wrapper
+            .child(el().w_full().pl(overlay_pl).child(wikilink_menu_popover(s, t)));
+    }
+    if s.block_menu_id.as_ref() == Some(&block.id) {
+        wrapper = wrapper.child(
+            el().w_full()
+                .pl(overlay_pl)
+                .child(block_action_menu(&block.id, &block.kind, t, s.locale)),
+        );
     }
     wrapper
 }
@@ -580,9 +640,11 @@ fn render_column_list_block(
 
     let flat = s.visible_flat_blocks();
     let mut children_by_parent: HashMap<&Id, Vec<&Block>> = HashMap::new();
+    let mut parent_of: HashMap<&Id, &Id> = HashMap::new();
     for b in &s.active_blocks {
         if let Some(parent) = &b.parent_block_id {
             children_by_parent.entry(parent).or_default().push(b);
+            parent_of.insert(&b.id, parent);
         }
     }
     let block_by_id: HashMap<&Id, &Block> = s.active_blocks.iter().map(|b| (&b.id, b)).collect();
@@ -592,12 +654,17 @@ fn render_column_list_block(
             BlockKind::Column { ratio } if ratio > 0.05 => ratio,
             _ => 0.5,
         };
-        // 收集该列全部子孙（含多级嵌套），再排除更深层 ColumnList 自行渲染的子树，避免重复渲染
+        // 收集该列全部子孙（含多级嵌套，遇 parent 环上的祖先即停止），
+        // 再排除更深层 ColumnList 的 Column 子树（由嵌套容器自行渲染），避免重复渲染
+        let ancestors = ancestor_ids(&parent_of, col_blk.parent_block_id.as_ref());
         let mut subtree_ids: HashSet<Id> = HashSet::new();
         let mut stack = vec![col_blk.id.clone()];
         while let Some(pid) = stack.pop() {
             if let Some(kids) = children_by_parent.get(&pid) {
                 for b in kids {
+                    if ancestors.contains(&b.id) {
+                        continue;
+                    }
                     if subtree_ids.insert(b.id.clone()) {
                         stack.push(b.id.clone());
                     }
@@ -607,11 +674,24 @@ fn render_column_list_block(
         let mut nested_owned: HashSet<Id> = HashSet::new();
         for b in &s.active_blocks {
             if subtree_ids.contains(&b.id) && matches!(b.kind, BlockKind::ColumnList) {
-                let mut nested = vec![b.id.clone()];
+                let Some(nested_kids) = children_by_parent.get(&b.id) else {
+                    continue;
+                };
+                let mut nested: Vec<Id> = Vec::new();
+                for c in nested_kids {
+                    if subtree_ids.contains(&c.id)
+                        && !ancestors.contains(&c.id)
+                        && matches!(c.kind, BlockKind::Column { .. })
+                        && nested_owned.insert(c.id.clone())
+                    {
+                        nested.push(c.id.clone());
+                    }
+                }
                 while let Some(pid) = nested.pop() {
                     if let Some(kids) = children_by_parent.get(&pid) {
                         for c in kids {
                             if subtree_ids.contains(&c.id)
+                                && !ancestors.contains(&c.id)
                                 && nested_owned.insert(c.id.clone())
                             {
                                 nested.push(c.id.clone());
