@@ -129,7 +129,10 @@ pub fn search_palette_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) 
                                     .color(t.ink)
                                     .grow(1.0)
                                     .shrink()
-                                    .on_edit(|st: &mut AppState| &mut st.palette_query)
+                                    .on_edit(|st: &mut AppState| {
+                                        st.refresh_palette_search();
+                                        &mut st.palette_query
+                                    })
                                     .on_submit(|st: &mut AppState, _tx| {
                                         if let Some(hit) = st.palette_hits.get(st.palette_idx).cloned() {
                                             st.palette_open = false;
@@ -186,7 +189,10 @@ pub fn search_palette_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) 
                         .color(t.ink)
                         .grow(1.0)
                         .shrink()
-                        .on_edit(|st: &mut AppState| &mut st.palette_query)
+                        .on_edit(|st: &mut AppState| {
+                                        st.refresh_palette_search();
+                                        &mut st.palette_query
+                                    })
                         .on_submit(|st: &mut AppState, _tx| {
                             if let Some(hit) = st.palette_hits.get(st.palette_idx).cloned() {
                                 st.palette_open = false;
@@ -247,6 +253,8 @@ pub fn trash_overlay(s: &AppState, t: &NotionTheme) -> El {
         for p in &s.trash {
             let pid_r = p.id.clone();
             let pid_d = p.id.clone();
+            let pid_c = p.id.clone();
+            let confirming = s.trash_confirm_id.as_ref() == Some(&p.id);
             rows = rows.child(
                 row()
                     .key(format!("tr-{}", p.id))
@@ -283,26 +291,67 @@ pub fn trash_overlay(s: &AppState, t: &NotionTheme) -> El {
                                     .color(t.ink),
                             ),
                     )
-                    .child(
+                    .child(if confirming {
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                el().key(format!("tr-del-cancel-{}", p.id))
+                                    .px(8.0)
+                                    .py(3.0)
+                                    .radius(radius::SM)
+                                    .fill(t.surface_subtle)
+                                    .hover(t.active)
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(|st: &mut AppState| st.trash_confirm_id = None)
+                                    .child(
+                                        text(s.locale.t("取消", "Cancel"))
+                                            .font(ui_ty::MICRO)
+                                            .color(t.ink),
+                                    ),
+                            )
+                            .child(
+                                el().key(format!("tr-del-confirm-{}", p.id))
+                                    .px(8.0)
+                                    .py(3.0)
+                                    .radius(radius::SM)
+                                    .fill(t.danger)
+                                    .hover(t.danger_soft)
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.trash_confirm_id = None;
+                                        st.purge_page(&pid_d);
+                                    })
+                                    .child(
+                                        text(s.locale.t("确认删除", "Confirm Delete"))
+                                            .font(ui_ty::MICRO)
+                                            .color(t.ink_inverse),
+                                    ),
+                            )
+                    } else {
                         el().key(format!("tr-del-{}", p.id))
                             .px(8.0)
                             .py(3.0)
                             .radius(radius::SM)
                             .fill(t.danger_soft)
+                            .hover(t.hover)
                             .cursor(Cursor::Pointer)
-                            .on_press(move |st: &mut AppState| st.purge_page(&pid_d))
+                            .on_press(move |st: &mut AppState| {
+                                st.trash_confirm_id = Some(pid_c.clone());
+                            })
                             .child(
                                 text(s.locale.t("永久删", "Delete Forever"))
                                     .font(ui_ty::MICRO)
                                     .color(t.danger),
-                            ),
-                    ),
+                            )
+                    }),
             );
         }
     }
 
     let modal = col()
-        .w(420.0)
+        .w_full()
+        .max_w(420.0)
         .radius(radius::XL)
         .fill(t.surface)
         .border(1.0, t.border_strong)
@@ -327,7 +376,10 @@ pub fn trash_overlay(s: &AppState, t: &NotionTheme) -> El {
                         .center()
                         .hover(t.hover)
                         .cursor(Cursor::Pointer)
-                        .on_press(|st: &mut AppState| st.trash_open = false)
+                        .on_press(|st: &mut AppState| {
+                            st.trash_open = false;
+                            st.trash_confirm_id = None;
+                        })
                         .child(ic(&icons::CLOSE, sz::DESK_ITEM, t.ink_muted)),
                 ),
         )
@@ -338,10 +390,19 @@ pub fn trash_overlay(s: &AppState, t: &NotionTheme) -> El {
         .w_full()
         .h_full()
         .pt(96.0)
+        .px(16.0)
         .center_y()
         .fill(t.backdrop)
-        .on_press(|st: &mut AppState| st.trash_open = false)
-        .child(el().on_press(|_: &mut AppState| {}).child(modal))
+        .on_press(|st: &mut AppState| {
+            st.trash_open = false;
+            st.trash_confirm_id = None;
+        })
+        .child(
+            el().w_full()
+                .max_w(420.0)
+                .on_press(|_: &mut AppState| {})
+                .child(modal),
+        )
 }
 
 

@@ -13,10 +13,20 @@ use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, col, el, row, text, text_input};
 use runotion_core::editor_ops::{DropPlacement, FlatBlockItem};
 use runotion_core::{Block, BlockKind, Id};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// 收集属于 `BlockKind::ColumnList` 内部的子孙块 ID（由双栏容器直接渲染，主列表跳过防重复）
 pub(super) fn collect_column_descendant_ids(blocks: &[Block]) -> HashSet<Id> {
+    // 单次线性构建 parent -> children 索引，再 BFS 收集，避免每个弹出节点都全表扫描
+    let mut children_by_parent: HashMap<&Id, Vec<Id>> = HashMap::new();
+    for b in blocks {
+        if let Some(parent) = &b.parent_block_id {
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(b.id.clone());
+        }
+    }
     let mut owned = HashSet::new();
     let mut queue: Vec<Id> = blocks
         .iter()
@@ -24,9 +34,11 @@ pub(super) fn collect_column_descendant_ids(blocks: &[Block]) -> HashSet<Id> {
         .map(|b| b.id.clone())
         .collect();
     while let Some(pid) = queue.pop() {
-        for b in blocks {
-            if b.parent_block_id.as_ref() == Some(&pid) && owned.insert(b.id.clone()) {
-                queue.push(b.id.clone());
+        if let Some(kids) = children_by_parent.get(&pid) {
+            for kid in kids {
+                if owned.insert(kid.clone()) {
+                    queue.push(kid.clone());
+                }
             }
         }
     }
@@ -210,7 +222,32 @@ pub(super) fn render_block_row(
             .child(body)
             .child(pills)
     };
-    let content_row = row_el.child(body_slot);
+    let content_row = if m.is_mobile() {
+        // 移动端无左侧 gutter：为每块提供显式「更多」入口，打开块操作菜单（移动/复制/删除/转换）
+        let bid_mobile_menu = block.id.clone();
+        row_el
+            .child(body_slot)
+            .child(
+                el().key(format!("blk-more-{}", block.id))
+                    .size(26.0, 26.0)
+                    .shrink_by(0.0)
+                    .radius(radius::XS)
+                    .center()
+                    .hover(t.hover)
+                    .cursor(Cursor::Pointer)
+                    .help(s.locale.t("块操作菜单", "Block actions"))
+                    .on_press(move |st: &mut AppState| {
+                        st.block_menu_id = if st.block_menu_id.as_ref() == Some(&bid_mobile_menu) {
+                            None
+                        } else {
+                            Some(bid_mobile_menu.clone())
+                        };
+                    })
+                    .child(ic(&icons::MORE_HORIZONTAL, sz::DESK_SM, t.ink_muted)),
+            )
+    } else {
+        row_el.child(body_slot)
+    };
 
     let mut wrapper = col()
         .key(format!("blk-wrap-{}", block.id))
@@ -541,17 +578,61 @@ fn render_column_list_block(
         row().key(format!("col-list-{}", list_block.id)).w_full().my(6.0).gap(14.0)
     };
 
+    let flat = s.visible_flat_blocks();
+    let mut children_by_parent: HashMap<&Id, Vec<&Block>> = HashMap::new();
+    for b in &s.active_blocks {
+        if let Some(parent) = &b.parent_block_id {
+            children_by_parent.entry(parent).or_default().push(b);
+        }
+    }
+    let block_by_id: HashMap<&Id, &Block> = s.active_blocks.iter().map(|b| (&b.id, b)).collect();
+
     for col_blk in columns {
         let ratio = match col_blk.kind {
             BlockKind::Column { ratio } if ratio > 0.05 => ratio,
             _ => 0.5,
         };
-        let mut children: Vec<&Block> = s
-            .active_blocks
+        // 收集该列全部子孙（含多级嵌套），再排除更深层 ColumnList 自行渲染的子树，避免重复渲染
+        let mut subtree_ids: HashSet<Id> = HashSet::new();
+        let mut stack = vec![col_blk.id.clone()];
+        while let Some(pid) = stack.pop() {
+            if let Some(kids) = children_by_parent.get(&pid) {
+                for b in kids {
+                    if subtree_ids.insert(b.id.clone()) {
+                        stack.push(b.id.clone());
+                    }
+                }
+            }
+        }
+        let mut nested_owned: HashSet<Id> = HashSet::new();
+        for b in &s.active_blocks {
+            if subtree_ids.contains(&b.id) && matches!(b.kind, BlockKind::ColumnList) {
+                let mut nested = vec![b.id.clone()];
+                while let Some(pid) = nested.pop() {
+                    if let Some(kids) = children_by_parent.get(&pid) {
+                        for c in kids {
+                            if subtree_ids.contains(&c.id)
+                                && nested_owned.insert(c.id.clone())
+                            {
+                                nested.push(c.id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut items: Vec<FlatBlockItem> = flat
             .iter()
-            .filter(|b| b.parent_block_id.as_ref() == Some(&col_blk.id))
+            .filter(|it| {
+                subtree_ids.contains(&it.block_id) && !nested_owned.contains(&it.block_id)
+            })
+            .cloned()
             .collect();
-        children.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+        if let Some(base_depth) = items.iter().map(|i| i.depth).min() {
+            for item in &mut items {
+                item.depth = item.depth.saturating_sub(base_depth);
+            }
+        }
 
         let mut col_el = col()
             .key(format!("col-pane-{}", col_blk.id))
@@ -565,14 +646,10 @@ fn render_column_list_block(
             .fill(t.surface_subtle)
             .border(1.0, t.border);
 
-        for child in children {
-            let dummy_item = FlatBlockItem {
-                block_id: child.id.clone(),
-                depth: 0,
-                list_index: None,
-                has_children: false,
-            };
-            col_el = col_el.child(render_block_body(s, child, &dummy_item, typo, t, m));
+        for item in &items {
+            if let Some(child) = block_by_id.get(&item.block_id) {
+                col_el = col_el.child(render_block_row(s, child, item, typo, t, m));
+            }
         }
         container = container.child(col_el);
     }
@@ -619,17 +696,20 @@ fn block_text_input_inner(
         .color(color)
         .w_full()
         .py(2.0)
-        .on_edit_opt(move |st: &mut AppState| st.block_edits.get_mut(&bid_edit))
-        .on_submit(move |st: &mut AppState, _tx| st.split_block_on_enter(&bid_submit));
+        .on_edit_opt(move |st: &mut AppState| st.block_edits.get_mut(&bid_edit));
 
     if preview_inline_md {
-        input = input.on_input_paste(move |st: &mut AppState, content: &rune::ClipboardContent, _tx| {
-            if !content.files().is_empty() && content.text().trim().is_empty() {
-                st.handle_dropped_files_on_page(content.files());
-                return true;
-            }
-            st.paste_markdown_into_block(&bid_paste, content.text())
-        });
+        input = input
+            .on_submit(move |st: &mut AppState, _tx| st.split_block_on_enter(&bid_submit))
+            .on_input_paste(
+                move |st: &mut AppState, content: &rune::ClipboardContent, _tx| {
+                    if !content.files().is_empty() && content.text().trim().is_empty() {
+                        st.handle_dropped_files_on_page(content.files());
+                        return true;
+                    }
+                    st.paste_markdown_into_block(&bid_paste, content.text())
+                },
+            );
     }
 
     // 未聚焦时以行内富文本样式呈现并隐去 ** / * / ` 定界符，点击聚焦即恢复原文编辑

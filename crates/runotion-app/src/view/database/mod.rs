@@ -9,14 +9,13 @@ pub use row_peek::row_peek_overlay;
 
 use crate::i18n::Locale;
 use crate::state::AppState;
+use crate::state::database::property_type_label;
 use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
 use crate::viewport::LayoutMetrics;
 use board::render_board_view;
 use calendar_list_gallery::{render_calendar_view, render_gallery_view, render_list_view};
 use rune::{Cursor, El, ScrollSpec, col, el, row, text, text_input};
-use runotion_core::{
-    DbProperty, DbViewConfig, DbViewType, Id, Page, PropertyType, Store,
-};
+use runotion_core::{DbProperty, DbViewType, Id, Page, PropertyType, Store};
 use table::render_table_view;
 
 /// 全页数据库主视图（当 `active_page.kind == PageKind::Database` 时由 `editor.rs` 委派渲染）
@@ -120,15 +119,20 @@ pub fn inline_database_block_view(
 ) -> El {
     let Ok(db_page) = s.store.get_page(database_id) else {
         return el().w_full().py(8.0).child(
-            text("（关联的数据库已移入回收站或不存在）")
-                .font(ui_ty::CAPTION)
-                .color(t.ink_muted),
+            text(s.locale.t(
+                "（关联的数据库已移入回收站或不存在）",
+                "(Linked database was moved to trash or no longer exists)",
+            ))
+            .font(ui_ty::CAPTION)
+            .color(t.ink_muted),
         );
     };
-    let Ok(qr) = s
-        .store
-        .query_database(database_id, &DbViewConfig::default(), None)
-    else {
+    // 命中 AppState 内嵌数据库查询缓存；仅缓存缺失时按保存视图配置回退查询一次
+    let cached_qr = s.inline_db_queries.get(database_id).cloned().or_else(|| {
+        let cfg = s.database_view_config(database_id);
+        s.store.query_database(database_id, &cfg, None).ok()
+    });
+    let Some(qr) = cached_qr else {
         return el();
     };
     let db_open = database_id.clone();
@@ -174,7 +178,11 @@ pub fn inline_database_block_view(
                         .on_press(move |st: &mut AppState| {
                             st.create_db_row_in_group(&db_new, None);
                         })
-                        .child(text("+ 新建").font(ui_ty::MICRO).color(t.ink_inverse)),
+                        .child(
+                            text(s.locale.t("+ 新建", "+ New"))
+                                .font(ui_ty::MICRO)
+                                .color(t.ink_inverse),
+                        ),
                 )
                 .child(
                     el().key(format!("inline-db-open-{}", database_id))
@@ -185,7 +193,11 @@ pub fn inline_database_block_view(
                         .hover(t.hover)
                         .cursor(Cursor::Pointer)
                         .on_press(move |st: &mut AppState| st.select_page(&db_open))
-                        .child(text("↗ 全屏").font(ui_ty::MICRO).color(t.ink_secondary)),
+                        .child(
+                            text(s.locale.t("↗ 全屏", "↗ Open"))
+                                .font(ui_ty::MICRO)
+                                .color(t.ink_secondary),
+                        ),
                 ),
         )
         .child(
@@ -295,25 +307,7 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
 
     let mut actions = row().gap(6.0).center_y();
     if !m.is_mobile() {
-        actions = actions.child(
-            el().w(148.0)
-                .h(26.0)
-                .px(8.0)
-                .radius(radius::SM)
-                .fill(t.surface_subtle)
-                .border(1.0, t.border)
-                .center_y()
-                .child(
-                    text_input(&s.db_search, ui_ty::MICRO)
-                        .key("db-search-input")
-                        .label(s.locale.t("搜索记录", "Search records"))
-                        .placeholder(s.locale.t("搜索记录...", "Search records..."), t.ink_placeholder)
-                        .color(t.ink)
-                        .w_full()
-                        .on_edit(|st: &mut AppState| &mut st.db_search)
-                        .on_submit(|st: &mut AppState, _tx| st.reload_active_database()),
-                ),
-        );
+        actions = actions.child(db_search_box(s, t, false));
     }
 
     let active_vt = s
@@ -440,6 +434,7 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
             .pb(6.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
             .child(tabs)
+            .child(db_search_box(s, t, true))
             .child(actions)
     } else {
         row()
@@ -454,6 +449,35 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
     }
 }
 
+
+/// 数据库搜索框：桌面端收窄嵌入工具行，移动端占满整行避免被隐藏
+fn db_search_box(s: &AppState, t: &NotionTheme, full_width: bool) -> El {
+    let mut box_el = el();
+    box_el = if full_width {
+        box_el.w_full().h(30.0)
+    } else {
+        box_el.w(148.0).h(26.0)
+    };
+    box_el
+        .px(8.0)
+        .radius(radius::SM)
+        .fill(t.surface_subtle)
+        .border(1.0, t.border)
+        .center_y()
+        .child(
+            text_input(&s.db_search, ui_ty::MICRO)
+                .key("db-search-input")
+                .label(s.locale.t("搜索记录", "Search records"))
+                .placeholder(
+                    s.locale.t("搜索记录...", "Search records..."),
+                    t.ink_placeholder,
+                )
+                .color(t.ink)
+                .w_full()
+                .on_edit(|st: &mut AppState| &mut st.db_search)
+                .on_submit(|st: &mut AppState, _tx| st.reload_active_database()),
+        )
+}
 
 fn add_property_bar(s: &AppState, t: &NotionTheme) -> El {
     let quick_types = [
@@ -480,7 +504,11 @@ fn add_property_bar(s: &AppState, t: &NotionTheme) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| st.add_db_property(pt))
                 .child(
-                    text(format!("{} {}", pt.icon(), pt.display_label()))
+                    text(format!(
+                        "{} {}",
+                        pt.icon(),
+                        property_type_label(pt, s.locale)
+                    ))
                         .font(ui_ty::MICRO)
                         .color(t.ink),
                 ),
@@ -507,11 +535,17 @@ fn add_property_bar(s: &AppState, t: &NotionTheme) -> El {
                 .child(
                     text_input(&s.db_new_prop_name, ui_ty::MICRO)
                         .key("db-new-prop-name")
-                        .label("属性名")
-                        .placeholder("属性名称（如 AI 摘要）", t.ink_placeholder)
+                        .label(s.locale.t("属性名", "Property Name"))
+                        .placeholder(
+                            s.locale.t("属性名称（如 AI 摘要）", "Property name (e.g. AI Summary)"),
+                            t.ink_placeholder,
+                        )
                         .color(t.ink)
                         .w_full()
-                        .on_edit(|st: &mut AppState| &mut st.db_new_prop_name),
+                        .on_edit(|st: &mut AppState| &mut st.db_new_prop_name)
+                        .on_submit(|st: &mut AppState, _tx| {
+                            st.add_db_property(PropertyType::Text)
+                        }),
                 ),
         )
         .child(chips)

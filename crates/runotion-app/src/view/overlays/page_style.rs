@@ -5,7 +5,7 @@ use crate::state::AppState;
 use crate::theme::{NotionTheme, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
-use rune::{Cursor, El, Tx, col, el, row, text};
+use rune::{Cursor, El, ScrollSpec, Tx, col, el, row, text};
 use runotion_core::FontFamily;
 
 /// 移动端 `•••` 底部滑出 Bottom Sheet（收纳换图标/换封面/Ask AI + 字体风格/小字/移入回收站）
@@ -16,25 +16,18 @@ pub fn page_style_mobile_sheet(s: &AppState, t: &NotionTheme, m: &LayoutMetrics)
     let pid_trash = page.id.clone();
     let style = &page.style;
 
-    let sheet = col()
-        .key("style-popover")
+    let sheet_body = col()
+        .key("style-sheet-scroll")
         .w_full()
+        .max_h((m.height * 0.85 - 56.0).max(0.0))
+        .shrink()
+        .min_h(0.0)
         .px(16.0)
-        .pt(10.0)
-        .pb(18.0 + m.safe_bottom)
+        .pb(12.0 + m.safe_bottom)
         .gap(14.0)
-        .radius(radius::XL)
-        .fill(t.surface)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-        .on_press(|_: &mut AppState| {})
-        // iOS Bottom Sheet 顶部拖动手柄
-        .child(
-            row()
-                .w_full()
-                .center()
-                .pb(2.0)
-                .child(el().size(36.0, 4.0).radius(radius::PILL).fill(t.border_strong)),
-        )
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         // 快捷三联动作：换图标 / 换封面 / Ask AI（平时不在阅读页顶部占位）
         .child(
             row()
@@ -57,7 +50,8 @@ pub fn page_style_mobile_sheet(s: &AppState, t: &NotionTheme, m: &LayoutMetrics)
                                 Some("📝") => Some("✦".to_string()),
                                 Some("✦") => Some("🚀".to_string()),
                                 Some("🚀") => Some("🧠".to_string()),
-                                _ => None,
+                                // 自定义/同步图标不直接清空，轮换回首个预设
+                                _ => Some("📝".to_string()),
                             };
                             st.set_active_icon(next);
                         })
@@ -94,7 +88,15 @@ pub fn page_style_mobile_sheet(s: &AppState, t: &NotionTheme, m: &LayoutMetrics)
                                         id: "notion-sky".to_string(),
                                     })
                                 }
-                                _ => None,
+                                Some(runotion_core::PageCover::Gradient { id })
+                                    if id == "notion-sky" =>
+                                {
+                                    None
+                                }
+                                // 上传图片 / 纯色 / 自定义封面轮换回首个预设，避免误清空用户封面
+                                _ => Some(runotion_core::PageCover::Gradient {
+                                    id: "notion-warm".to_string(),
+                                }),
                             };
                             st.set_active_cover(next);
                         })
@@ -255,6 +257,26 @@ pub fn page_style_mobile_sheet(s: &AppState, t: &NotionTheme, m: &LayoutMetrics)
                         .color(t.danger),
                 ),
         );
+
+    // Bottom Sheet 高度上限 85% 视口，主体可滚动，短屏/横屏/软键盘下拖动手柄与操作区仍可触达
+    let sheet = col()
+        .key("style-popover")
+        .w_full()
+        .max_h(m.height * 0.85)
+        .radius(radius::XL)
+        .fill(t.surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .on_press(|_: &mut AppState| {})
+        .child(
+            row()
+                .w_full()
+                .px(16.0)
+                .pt(10.0)
+                .pb(4.0)
+                .center()
+                .child(el().size(36.0, 4.0).radius(radius::PILL).fill(t.border_strong)),
+        )
+        .child(sheet_body);
 
     col()
         .key("style-sheet-backdrop")

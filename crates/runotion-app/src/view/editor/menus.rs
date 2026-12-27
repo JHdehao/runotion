@@ -151,6 +151,7 @@ pub(super) fn inline_ai_bar(ai: &crate::state::InlineAiState, t: &NotionTheme, l
                     false,
                     t,
                     |st| {
+                        st.stop_ai();
                         st.inline_ai = None;
                     },
                 )),
@@ -184,6 +185,7 @@ pub(super) fn inline_ai_bar(ai: &crate::state::InlineAiState, t: &NotionTheme, l
                 ))
                 .child(el().grow(1.0))
                 .child(ai_action_pill("ai-close", "Esc", false, t, |st| {
+                    st.stop_ai();
                     st.inline_ai = None;
                 })),
         );
@@ -379,7 +381,7 @@ pub(super) fn wikilink_menu_popover(s: &AppState, t: &NotionTheme) -> El {
 }
 
 /// 点击块左侧 `⋮⋮` 弹出的 Notion 块操作菜单
-pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
+pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme, locale: Locale) -> El {
     let b_ai = block_id.clone();
     let b_h1 = block_id.clone();
     let b_todo = block_id.clone();
@@ -388,6 +390,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
     let b_dn = block_id.clone();
     let b_dup = block_id.clone();
     let b_del = block_id.clone();
+    let ai_mode = locale.t("改写当前块", "Rewrite this block");
 
     col()
         .key("block-action-menu")
@@ -403,17 +406,17 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
         .child(menu_row(
             "bm-ai",
             "✦",
-            "Ask AI 改写此块",
+            locale.t("Ask AI 改写此块", "Ask AI to Rewrite"),
             true,
             false,
             t,
-            move |st| st.open_inline_ai(&b_ai, "改写当前块"),
+            move |st| st.open_inline_ai(&b_ai, ai_mode),
         ))
         .child(el().w_full().h(1.0).my(3.0).fill(t.divider))
         .child(menu_row(
             "bm-h1",
             "H1",
-            "转为一级标题",
+            locale.t("转为一级标题", "Turn into Heading 1"),
             false,
             false,
             t,
@@ -422,7 +425,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
         .child(menu_row(
             "bm-todo",
             "☑",
-            "转为待办",
+            locale.t("转为待办", "Turn into To-do"),
             false,
             false,
             t,
@@ -431,7 +434,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
         .child(menu_row(
             "bm-callout",
             "💡",
-            "转为提示框",
+            locale.t("转为提示框", "Turn into Callout"),
             false,
             false,
             t,
@@ -451,7 +454,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
             menu_row(
                 "bm-image",
                 "🖼",
-                "转为图片块",
+                locale.t("转为图片块", "Turn into Image"),
                 false,
                 false,
                 t,
@@ -475,7 +478,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
         .child(menu_row(
             "bm-up",
             "↑",
-            "上移一层",
+            locale.t("上移一层", "Move Up One Level"),
             false,
             false,
             t,
@@ -484,7 +487,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
         .child(menu_row(
             "bm-dn",
             "↓",
-            "下移一层",
+            locale.t("下移一层", "Move Down One Level"),
             false,
             false,
             t,
@@ -493,7 +496,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
         .child(menu_row(
             "bm-dup",
             "❐",
-            "复制块",
+            locale.t("复制块", "Duplicate Block"),
             false,
             false,
             t,
@@ -502,7 +505,7 @@ pub(super) fn block_action_menu(block_id: &Id, t: &NotionTheme) -> El {
         .child(menu_row(
             "bm-del",
             "🗑",
-            "删除",
+            locale.t("删除", "Delete"),
             false,
             true,
             t,

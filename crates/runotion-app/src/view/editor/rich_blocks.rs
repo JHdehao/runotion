@@ -199,7 +199,6 @@ pub(super) fn render_simple_table_block(
         .fill(t.surface)
         .border(1.0, t.border_strong);
 
-    let fallback_edit = TextEdit::new("");
     for (r_idx, row_cells) in rows.iter().enumerate() {
         let is_header = *has_header_row && r_idx == 0;
         let mut r_el = row()
@@ -217,7 +216,9 @@ pub(super) fn render_simple_table_block(
         for c_idx in 0..col_count {
             let cell_val = row_cells.get(c_idx).cloned().unwrap_or_default();
             let cell_key = (block.id.clone(), r_idx, c_idx);
-            let edit_ref = s.table_cell_edits.get(&cell_key).unwrap_or(&fallback_edit);
+            let mut cell_fallback = TextEdit::new(&cell_val);
+            cell_fallback.set_single_line(true);
+            let edit_ref = s.table_cell_edits.get(&cell_key).unwrap_or(&cell_fallback);
             let bid_edit = block.id.clone();
             let fallback_val = cell_val.clone();
             let mut cell_box = el()

@@ -36,7 +36,7 @@ pub(super) fn ai_threads_sidebar(s: &AppState, t: &NotionTheme) -> El {
         );
     } else {
         for th in &s.ai_threads {
-            list = list.child(ai_thread_row(s, th, t));
+            list = list.child(ai_thread_row(s, th, t, false));
         }
     }
 
@@ -167,7 +167,7 @@ pub(super) fn ai_threads_dropdown(s: &AppState, t: &NotionTheme) -> El {
         );
     } else {
         for th in &s.ai_threads {
-            rows = rows.child(ai_thread_row(s, th, t));
+            rows = rows.child(ai_thread_row(s, th, t, true));
         }
     }
 
@@ -179,9 +179,15 @@ pub(super) fn ai_threads_dropdown(s: &AppState, t: &NotionTheme) -> El {
         .child(rows)
 }
 
-fn ai_thread_row(s: &AppState, th: &runotion_core::AiThread, t: &NotionTheme) -> El {
+fn ai_thread_row(
+    s: &AppState,
+    th: &runotion_core::AiThread,
+    t: &NotionTheme,
+    inline_actions: bool,
+) -> El {
     let active = s.ai_thread_persisted && s.ai.thread_id == th.id;
-    let hovered = s.hovered_ai_thread_id.as_ref() == Some(&th.id);
+    // 抽屉/移动端无 hover 事件：强制常显删除按钮，并放大触屏点击行高
+    let hovered = inline_actions || s.hovered_ai_thread_id.as_ref() == Some(&th.id);
     let tid_open = th.id.clone();
     let tid_del = th.id.clone();
     let tid_hover = th.id.clone();
@@ -194,7 +200,7 @@ fn ai_thread_row(s: &AppState, th: &runotion_core::AiThread, t: &NotionTheme) ->
     let mut row_el = row()
         .key(format!("ai-th-{}", th.id))
         .w_full()
-        .h(30.0)
+        .h(if inline_actions { 38.0 } else { 30.0 })
         .px(8.0)
         .gap(6.0)
         .center_y()
@@ -235,7 +241,7 @@ fn ai_thread_row(s: &AppState, th: &runotion_core::AiThread, t: &NotionTheme) ->
     if hovered {
         row_el = row_el.child(
             el().key(format!("ai-th-del-{}", th.id))
-                .size(22.0, 22.0)
+                .size(if inline_actions { 30.0 } else { 22.0 }, if inline_actions { 30.0 } else { 22.0 })
                 .radius(radius::XS)
                 .center()
                 .hover(t.danger_soft)
@@ -251,14 +257,10 @@ fn ai_thread_row(s: &AppState, th: &runotion_core::AiThread, t: &NotionTheme) ->
 pub(super) fn quick_prompt_card(
     key: &'static str,
     title: &str,
-    query: &'static str,
+    subtitle: String,
+    prompt: &'static str,
     t: &NotionTheme,
-    locale: Locale,
 ) -> El {
-    let sub = match locale {
-        Locale::ZhCn => format!("检索“{query}”并附带来源"),
-        Locale::EnUs => format!("Search “{query}” with citations"),
-    };
     col()
         .key(key)
         .grow(1.0)
@@ -271,7 +273,7 @@ pub(super) fn quick_prompt_card(
         .border(1.0, t.border)
         .hover(t.ai_soft)
         .cursor(Cursor::Pointer)
-        .on_press(move |st: &mut AppState| st.send_ai_chat(Some(query)))
+        .on_press(move |st: &mut AppState| st.send_ai_chat(Some(prompt)))
         .child(text(title).font(ui_ty::SIDEBAR_ACTIVE).color(t.ink))
-        .child(text(sub).font(ui_ty::MICRO).color(t.ink_muted))
+        .child(text(subtitle).font(ui_ty::MICRO).color(t.ink_muted))
 }

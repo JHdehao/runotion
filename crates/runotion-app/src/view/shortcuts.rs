@@ -47,9 +47,8 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
         return true;
     }
 
-    // `⌘K` 面板导航
+    // `⌘K` 面板导航（搜索刷新已移至输入框 on_edit，避免按键预览读到上一帧查询且重复查库）
     if st.palette_open {
-        st.refresh_palette_search();
         let len = st.palette_hits.len();
         match ev.key {
             Key::Escape => {
@@ -72,8 +71,40 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
         }
     }
 
+    // 编辑器块级/菜单按键共用的浮层与焦点守卫
+    let modal_or_ai_focused = st.ai_input.focused
+        || st.title_edit.focused
+        || st.inline_ai.is_some()
+        || st.ai_settings_open
+        || st.ai_model_picker_open
+        || st.settings_open
+        || st.sidebar_custom_open
+        || st.page_menu.is_some()
+        || st.page_peek.is_some()
+        || st.import_sync_open
+        || st.templates_open
+        || st.history_open
+        || st.row_peek.is_some();
+    // 菜单归属块失去编辑焦点或弹窗/AI 输入聚焦时，菜单视为过期并清理，避免吞键或误操作旧块
+    let wiki_owned = !modal_or_ai_focused
+        && st
+            .wikilink_menu
+            .as_ref()
+            .is_some_and(|m| menu_block_focused(st, &m.block_id));
+    let slash_owned = !modal_or_ai_focused
+        && st
+            .slash_menu
+            .as_ref()
+            .is_some_and(|m| menu_block_focused(st, &m.block_id));
+    if st.wikilink_menu.is_some() && !wiki_owned {
+        st.wikilink_menu = None;
+    }
+    if st.slash_menu.is_some() && !slash_owned {
+        st.slash_menu = None;
+    }
+
     // `[[` 双向链接菜单键盘导航（↑ / ↓ / Enter / Esc）
-    if st.wikilink_menu.is_some() {
+    if wiki_owned {
         let cands: Vec<runotion_core::Id> = st
             .filtered_wikilink_candidates()
             .into_iter()
@@ -113,7 +144,7 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
     }
 
     // `/` 斜杠菜单导航
-    if st.slash_menu.is_some() {
+    if slash_owned {
         let cmds = st.filtered_slash_commands();
         let len = cmds.len();
         match ev.key {
@@ -191,6 +222,7 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
             return true;
         }
         if st.inline_ai.is_some() {
+            st.stop_ai();
             st.inline_ai = None;
             return true;
         }
@@ -212,6 +244,7 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
         }
         if st.trash_open {
             st.trash_open = false;
+            st.trash_confirm_id = None;
             return true;
         }
         if st.ai_mode != AiPanelMode::Closed {
@@ -221,19 +254,6 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
     }
 
     // 编辑器块级按键：仅在正文块实际聚焦且无浮层/AI 输入聚焦时生效，避免截胡 AI 输入框或弹窗的 Backspace/Tab
-    let modal_or_ai_focused = st.ai_input.focused
-        || st.title_edit.focused
-        || st.inline_ai.is_some()
-        || st.ai_settings_open
-        || st.ai_model_picker_open
-        || st.settings_open
-        || st.sidebar_custom_open
-        || st.page_menu.is_some()
-        || st.page_peek.is_some()
-        || st.import_sync_open
-        || st.templates_open
-        || st.history_open
-        || st.row_peek.is_some();
     if st.nav_view == NavView::Page
         && !modal_or_ai_focused
         && let Some(bid) = st.focused_block_id.clone()
@@ -265,6 +285,18 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
         if ev.key == Key::Backspace && !ev.mods.cmd && !ev.mods.ctrl {
             return st.handle_backspace_at_start(&bid);
         }
+        // 代码块内普通 Enter 保留换行；Cmd/Ctrl+Enter 才退出并拆分出新段落
+        if ev.key == Key::Enter
+            && (ev.mods.cmd || ev.mods.ctrl)
+            && st
+                .active_blocks
+                .iter()
+                .find(|b| b.id == bid)
+                .is_some_and(|b| matches!(b.kind, runotion_core::BlockKind::Code { .. }))
+        {
+            st.split_block_on_enter(&bid);
+            return true;
+        }
         if ev.key == Key::Tab {
             st.indent_block(&bid, ev.mods.shift);
             return true;
@@ -272,4 +304,10 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
     }
 
     false
+}
+
+fn menu_block_focused(st: &AppState, block_id: &runotion_core::Id) -> bool {
+    st.nav_view == NavView::Page
+        && st.focused_block_id.as_ref() == Some(block_id)
+        && st.block_edits.get(block_id).is_some_and(|e| e.focused)
 }

@@ -5,20 +5,11 @@ use crate::state::{AppState, PeekMode, RowPeekState};
 use crate::theme::{NotionTheme, radius, ui_ty};
 use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text, text_input};
-use runotion_core::{DbProperty, DbViewConfig, PropertyType, PropertyValue, Store};
+use runotion_core::{DbProperty, PropertyType, PropertyValue};
 
 pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &LayoutMetrics) -> El {
-    let props = s
-        .store
-        .list_db_properties(&peek.database_id)
-        .unwrap_or_default();
-    let row_vals = s
-        .store
-        .query_database(&peek.database_id, &DbViewConfig::default(), None)
-        .ok()
-        .and_then(|qr| qr.rows.into_iter().find(|r| r.page.id == peek.row_id))
-        .map(|r| r.values)
-        .unwrap_or_default();
+    let props = &peek.properties;
+    let row_vals = &peek.row_values;
 
     let is_center = peek.mode == PeekMode::Center && !m.is_mobile();
     let open_full_id = peek.row_id.clone();
@@ -172,37 +163,42 @@ pub fn row_peek_overlay(s: &AppState, peek: &RowPeekState, t: &NotionTheme, m: &
         .child(body);
 
     if m.is_mobile() {
-        // 移动端：圆角底部抽屉 Bottom Sheet
+        // 移动端：圆角底部抽屉 Bottom Sheet，避让软键盘与 Home Indicator，高度不超出剩余可视区
+        let avail_h = (m.height - m.safe_top - m.bottom_clearance() - 24.0).max(0.0);
+        let sheet_h = (m.height * 0.78).min(avail_h);
         col()
             .key("peek-backdrop")
             .w_full()
             .h_full()
+            .pb(m.bottom_clearance())
             .fill(t.backdrop)
             .on_press(|st: &mut AppState| st.close_row_peek())
             .child(el().grow(1.0))
             .child(
                 el().w_full()
-                    .h((m.height * 0.78).max(360.0))
+                    .h(sheet_h)
                     .radius(radius::XL)
                     .on_press(|_: &mut AppState| {})
                     .child(panel.w_full().h_full().radius(radius::XL)),
             )
     } else if is_center {
-        // 桌面端 Center Peek
+        // 桌面端 Center Peek（Medium 视口下按可用宽度收敛；短窗口按剩余高度收敛）
+        let center_max_h = (m.height - 96.0).max(0.0);
+        let center_h = (m.height - 112.0).clamp(0.0, 720.0).min(center_max_h);
         col()
             .key("peek-backdrop")
             .w_full()
             .h_full()
-            .pt(56.0)
+            .pt((m.height - center_h - 40.0).clamp(0.0, 56.0))
             .pb(40.0)
             .px(24.0)
             .center_y()
             .fill(t.backdrop)
             .on_press(|st: &mut AppState| st.close_row_peek())
             .child(
-                el().w(680.0)
+                el().w_full()
                     .max_w(680.0)
-                    .h((m.height - 112.0).clamp(420.0, 720.0))
+                    .h(center_h)
                     .on_press(|_: &mut AppState| {})
                     .child(panel.w_full().h_full().radius(radius::XL)),
             )

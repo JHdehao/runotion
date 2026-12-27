@@ -11,8 +11,8 @@ use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text, text_input};
 use tabs::{settings_ai_body, settings_general_body, settings_sidebar_body, settings_sync_body};
 
-/// 自定义侧边栏设置弹窗（控制各栏目显隐、「最近」条数与侧栏宽度，自动持久化）
-pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme) -> El {
+/// 侧边栏偏好设置共享主体（自定义侧边栏弹窗与设置中心「侧边栏」分栏共用同一套行与 widget key）
+pub(super) fn sidebar_prefs_body(s: &AppState, t: &NotionTheme) -> El {
     let prefs = &s.sidebar_prefs;
 
     let limit_row = row()
@@ -79,7 +79,6 @@ pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme) -> El {
             |st| st.update_sidebar_prefs(|p| p.width = 280.0),
         ));
 
-    // 自定义板块管理（`+ 添加板块` + 已有板块列表管理）
     let mut sections_box = col()
         .w_full()
         .gap(6.0)
@@ -159,11 +158,11 @@ pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme) -> El {
                         Locale::ZhCn => format!("{}（{} 页）", sec.title, sec.page_ids.len()),
                         Locale::EnUs => format!("{} ({} pages)", sec.title, sec.page_ids.len()),
                     })
-                        .font(ui_ty::CAPTION)
-                        .color(t.ink)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink(),
+                    .font(ui_ty::CAPTION)
+                    .color(t.ink)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink(),
                 )
                 .child(
                     el().key(format!("sbc-sec-toggle-cur-{}", sec.id))
@@ -185,12 +184,12 @@ pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme) -> El {
                             } else {
                                 s.locale.t("+ 收录当前页", "+ Add Current Page")
                             })
-                                .font(ui_ty::MICRO)
-                                .color(if cur_in_sec {
-                                    t.ai_on_accent
-                                } else {
-                                    t.ink_secondary
-                                }),
+                            .font(ui_ty::MICRO)
+                            .color(if cur_in_sec {
+                                t.ai_on_accent
+                            } else {
+                                t.ink_secondary
+                            }),
                         ),
                 )
                 .child(
@@ -207,10 +206,62 @@ pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme) -> El {
         );
     }
 
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(toggle_row(
+            "sbc-quick",
+            s.locale
+                .t("显示快捷导航（搜索 / AI / 主页）", "Show Quick Nav (Search / AI / Home)"),
+            prefs.show_quick_nav,
+            t,
+            |st| {
+                st.update_sidebar_prefs(|p| p.show_quick_nav = !p.show_quick_nav);
+            },
+        ))
+        .child(toggle_row(
+            "sbc-recent",
+            s.locale.t("显示「最近」栏目", "Show Recent Section"),
+            prefs.show_recent,
+            t,
+            |st| {
+                st.update_sidebar_prefs(|p| p.show_recent = !p.show_recent);
+            },
+        ))
+        .child(toggle_row(
+            "sbc-fav",
+            s.locale.t("显示「收藏」栏目", "Show Favorites Section"),
+            prefs.show_favorites,
+            t,
+            |st| {
+                st.update_sidebar_prefs(|p| p.show_favorites = !p.show_favorites);
+            },
+        ))
+        .child(toggle_row(
+            "sbc-priv",
+            s.locale.t("显示「私人空间」目录", "Show Private Pages"),
+            prefs.show_private,
+            t,
+            |st| {
+                st.update_sidebar_prefs(|p| p.show_private = !p.show_private);
+            },
+        ))
+        .child(el().w_full().h(1.0).my(4.0).fill(t.divider))
+        .child(limit_row)
+        .child(width_row)
+        .child(el().w_full().h(1.0).my(4.0).fill(t.divider))
+        .child(sections_box)
+}
+
+/// 自定义侧边栏设置弹窗（控制各栏目显隐、「最近」条数与侧栏宽度，自动持久化）
+pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) -> El {
+    let avail_h = (m.height - m.safe_top - m.bottom_clearance() - 32.0).max(0.0);
+    let body_max_h = (avail_h - 44.0).max(0.0);
     let modal = col()
         .key("sidebar-custom-modal")
         .w_full()
         .max_w(440.0)
+        .max_h(avail_h)
         .radius(radius::XL)
         .fill(t.surface)
         .border(1.0, t.border_strong)
@@ -221,6 +272,7 @@ pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme) -> El {
                 .h(44.0)
                 .px(16.0)
                 .gap(8.0)
+                .shrink()
                 .center_y()
                 .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
                 .child(crate::view::sidebar_toggle_icon(t.ink_secondary))
@@ -243,59 +295,26 @@ pub fn sidebar_customize_overlay(s: &AppState, t: &NotionTheme) -> El {
         )
         .child(
             col()
+                .key("sidebar-custom-scroll")
                 .w_full()
+                .max_h(body_max_h)
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
                 .px(16.0)
                 .py(12.0)
-                .gap(8.0)
-                .child(toggle_row(
-                    "sbc-quick",
-                    s.locale
-                        .t("显示快捷导航（搜索 / AI / 主页）", "Show Quick Nav (Search / AI / Home)"),
-                    prefs.show_quick_nav,
-                    t,
-                    |st| {
-                        st.update_sidebar_prefs(|p| p.show_quick_nav = !p.show_quick_nav);
-                    },
-                ))
-                .child(toggle_row(
-                    "sbc-recent",
-                    s.locale.t("显示「最近」栏目", "Show Recent Section"),
-                    prefs.show_recent,
-                    t,
-                    |st| {
-                        st.update_sidebar_prefs(|p| p.show_recent = !p.show_recent);
-                    },
-                ))
-                .child(toggle_row(
-                    "sbc-fav",
-                    s.locale.t("显示「收藏」栏目", "Show Favorites Section"),
-                    prefs.show_favorites,
-                    t,
-                    |st| {
-                        st.update_sidebar_prefs(|p| p.show_favorites = !p.show_favorites);
-                    },
-                ))
-                .child(toggle_row(
-                    "sbc-priv",
-                    s.locale.t("显示「私人空间」目录", "Show Private Pages"),
-                    prefs.show_private,
-                    t,
-                    |st| {
-                        st.update_sidebar_prefs(|p| p.show_private = !p.show_private);
-                    },
-                ))
-                .child(el().w_full().h(1.0).my(4.0).fill(t.divider))
-                .child(limit_row)
-                .child(width_row)
-                .child(el().w_full().h(1.0).my(4.0).fill(t.divider))
-                .child(sections_box),
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(sidebar_prefs_body(s, t)),
         );
 
     col()
         .key("sidebar-custom-backdrop")
         .w_full()
         .h_full()
-        .pt(64.0)
+        .pt(m.safe_top + 16.0)
+        .pb(m.bottom_clearance())
         .px(16.0)
         .center_y()
         .fill(t.backdrop)
@@ -440,15 +459,15 @@ pub fn settings_hub_overlay(
             .child(scroll_content)
     };
 
-    let modal_w = if is_mob {
-        (m.width - 20.0).max(300.0)
-    } else {
-        660.0
-    };
+    // 含 Medium 平板/分屏与短窗口：宽高均按当前视口收敛，避免固定 660×520 溢出裁剪
+    let modal_w = (m.width - 20.0).clamp(0.0, 660.0);
     let modal_h = if is_mob {
-        (m.height - m.safe_top - m.safe_bottom - 48.0).clamp(360.0, 620.0)
+        let avail_h = (m.height - m.safe_top - m.bottom_clearance() - 48.0).max(0.0);
+        avail_h.min(620.0)
     } else {
-        520.0
+        520.0_f32.min(
+            (m.height - 64.0 - m.safe_top - m.safe_bottom).max(320.0),
+        )
     };
 
     let modal = col()
@@ -492,7 +511,8 @@ pub fn settings_hub_overlay(
         .key("settings-hub-backdrop")
         .w_full()
         .h_full()
-        .pt(if is_mob { m.safe_top + 20.0 } else { 64.0 })
+        .pt(if is_mob { m.safe_top + 20.0 } else { 64.0 + m.safe_top })
+        .pb(m.safe_bottom)
         .px(10.0)
         .center_y()
         .fill(t.backdrop)

@@ -243,6 +243,19 @@ pub fn inline_markdown_decorations(
     let mut i = 0;
 
     while i < len {
+        // 反斜杠转义 Markdown 符号：隐藏反斜杠本身，保留被转义字符
+        if bytes[i] == b'\\' && i + 1 < len {
+            let next = bytes[i + 1];
+            if matches!(
+                next,
+                b'*' | b'_' | b'`' | b'~' | b'[' | b']' | b'(' | b')' | b'\\' | b'#'
+            ) {
+                concealed.push(i..i + 1);
+                i += 2;
+                continue;
+            }
+        }
+
         // 行内代码 `code`
         if bytes[i] == b'`'
             && let Some(rel_end) = src[i + 1..].find('`')
@@ -261,10 +274,40 @@ pub fn inline_markdown_decorations(
             continue;
         }
 
+        // 粗斜体 ***text***（必须先于 ** 匹配）
+        if src[i..].starts_with("***")
+            && let Some(rel_end) = find_closing_delim(src, i + 3, "***")
+            && rel_end > 0
+        {
+            let content_start = i + 3;
+            let content_end = content_start + rel_end;
+            concealed.push(i..content_start);
+            concealed.push(content_end..content_end + 3);
+            spans.push(Span::new(content_start, content_end).weight(650.0).italic());
+            i = content_end + 3;
+            continue;
+        }
+
         // 加粗 **text**
         if src[i..].starts_with("**")
             && let Some(rel_end) = find_closing_delim(src, i + 2, "**")
             && rel_end > 0
+        {
+            let content_start = i + 2;
+            let content_end = content_start + rel_end;
+            concealed.push(i..content_start);
+            concealed.push(content_end..content_end + 2);
+            spans.push(Span::new(content_start, content_end).weight(650.0));
+            i = content_end + 2;
+            continue;
+        }
+
+        // 加粗 __text__（与 parse_inline_rec 边界规则一致）
+        if src[i..].starts_with("__")
+            && !prev_is_alnum(src, i)
+            && let Some(rel_end) = find_closing_delim(src, i + 2, "__")
+            && rel_end > 0
+            && !next_is_alnum(src, i + 2 + rel_end + 2)
         {
             let content_start = i + 2;
             let content_end = content_start + rel_end;
@@ -289,9 +332,10 @@ pub fn inline_markdown_decorations(
             continue;
         }
 
-        // 斜体 *text*（排除 **）
+        // 斜体 *text*（排除 ** 及孤立空格后星号，与 parse_inline_rec 一致）
         if bytes[i] == b'*'
             && !src[i..].starts_with("**")
+            && !src[i + 1..].starts_with(' ')
             && let Some(rel_end) = find_closing_single_star(src, i + 1)
             && rel_end > 0
         {
@@ -515,7 +559,24 @@ fn parse_link(src: &str, start: usize) -> Option<(&str, usize)> {
     }
     let after_open_paren = start + 1 + close_bracket + 2;
     let url_rest = src.get(after_open_paren..)?;
-    let close_paren = url_rest.find(')')?;
+    // 括号配平定位链接结束位置，允许 URL 内含成对括号（如 Wikipedia 的 Foo_(bar)）
+    let mut depth = 1usize;
+    let mut close_paren = None;
+    for (idx, ch) in url_rest.char_indices() {
+        match ch {
+            '\n' => return None,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_paren = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_paren = close_paren?;
     let url = &url_rest[..close_paren];
     if url.contains('\n') {
         return None;

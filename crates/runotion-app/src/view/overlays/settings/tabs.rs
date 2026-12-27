@@ -1,10 +1,13 @@
 //! 设置中心 4 个分栏主体视图（常规 / 侧栏 / AI 引擎 / 同步与备份）
 
-use super::super::{keychain_status_badge, seg_pill, settings_field, toggle_row};
+use super::super::{
+    keychain_status_badge, secret_field, secret_placeholder, seg_pill, settings_field, toggle_row,
+};
 use crate::i18n::Locale;
+use crate::state::keychain;
 use crate::state::AppState;
 use crate::theme::{NotionTheme, ThemeMode, radius, ui_ty};
-use crate::view::icons::{self, ic, sz};
+
 use rune::{Cursor, El, FileDialogOptions, Tx, col, el, row, text, text_input};
 use runotion_agent::ProviderKind;
 
@@ -126,233 +129,18 @@ pub(super) fn settings_general_body(s: &AppState, t: &NotionTheme, _system_dark:
 }
 
 pub(super) fn settings_sidebar_body(s: &AppState, t: &NotionTheme) -> El {
-    let prefs = &s.sidebar_prefs;
-
-    let limit_row = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(s.locale.t("「最近」条数", "Recent Limit"))
-                .font(ui_ty::BTN)
-                .color(t.ink)
-                .grow(1.0),
-        )
-        .child(seg_pill(
-            "sb-rec-lim-3",
-            "3",
-            prefs.recent_limit == 3,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.recent_limit = 3),
-        ))
-        .child(seg_pill(
-            "sb-rec-lim-5",
-            "5",
-            prefs.recent_limit == 5,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.recent_limit = 5),
-        ))
-        .child(seg_pill(
-            "sb-rec-lim-8",
-            "8",
-            prefs.recent_limit == 8,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.recent_limit = 8),
-        ));
-
-    let width_row = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(s.locale.t("侧栏宽度", "Sidebar Width"))
-                .font(ui_ty::BTN)
-                .color(t.ink)
-                .grow(1.0),
-        )
-        .child(seg_pill(
-            "sb-w-compact",
-            s.locale.t("紧凑", "Compact"),
-            (prefs.width - 216.0).abs() < 4.0,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.width = 216.0),
-        ))
-        .child(seg_pill(
-            "sb-w-std",
-            s.locale.t("标准", "Standard"),
-            (prefs.width - 242.0).abs() < 4.0,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.width = 242.0),
-        ))
-        .child(seg_pill(
-            "sb-w-wide",
-            s.locale.t("宽敞", "Wide"),
-            (prefs.width - 280.0).abs() < 4.0,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.width = 280.0),
-        ));
-
-    let mut sections_box = col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            text(s.locale.t("自定义板块", "Custom Sections"))
-                .font(ui_ty::SIDEBAR_SECTION)
-                .color(t.ink_muted),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    el().grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(radius::MD)
-                        .fill(t.surface_subtle)
-                        .border(1.0, t.border)
-                        .child(
-                            text_input(&s.new_section_name, ui_ty::CAPTION)
-                                .key("sbc-new-section-input")
-                                .label(s.locale.t("新板块名称", "New Section Name"))
-                                .placeholder(
-                                    s.locale.t("输入板块名称…", "Section name..."),
-                                    t.ink_placeholder,
-                                )
-                                .color(t.ink)
-                                .w_full()
-                                .on_edit(|st: &mut AppState| &mut st.new_section_name)
-                                .on_submit(|st: &mut AppState, _tx| st.add_sidebar_section()),
-                        ),
-                )
-                .child(
-                    el().key("sbc-add-section-btn")
-                        .h(28.0)
-                        .px(10.0)
-                        .radius(radius::SM)
-                        .center()
-                        .fill(t.ai_accent)
-                        .hover(t.ai_accent_hover)
-                        .cursor(Cursor::Pointer)
-                        .on_press(|st: &mut AppState| st.add_sidebar_section())
-                        .child(
-                            text(s.locale.t("+ 添加板块", "+ Add Section"))
-                                .font(ui_ty::MICRO)
-                                .color(t.ai_on_accent),
-                        ),
-                ),
-        );
-
-    for sec in &prefs.custom_sections {
-        let sid_del = sec.id.clone();
-        let sid_pin = sec.id.clone();
-        let cur_in_sec = s
-            .active_page_id
-            .as_ref()
-            .is_some_and(|pid| sec.page_ids.iter().any(|x| x == pid.as_str()));
-        sections_box = sections_box.child(
-            row()
-                .key(format!("sbc-sec-item-{}", sec.id))
-                .w_full()
-                .h(30.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
-                .radius(radius::SM)
-                .fill(t.surface_subtle)
-                .child(
-                    text(format!("{} ({})", sec.title, sec.page_ids.len()))
-                        .font(ui_ty::CAPTION)
-                        .color(t.ink)
-                        .truncate()
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(
-                    el().key(format!("sbc-sec-toggle-cur-{}", sec.id))
-                        .h(22.0)
-                        .px(7.0)
-                        .radius(radius::XS)
-                        .center()
-                        .fill(if cur_in_sec { t.ai_accent } else { t.surface })
-                        .border(1.0, t.border)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |st: &mut AppState| {
-                            if let Some(pid) = st.active_page_id.clone() {
-                                st.toggle_page_in_section(&sid_pin, &pid);
-                            }
-                        })
-                        .child(
-                            text(if cur_in_sec {
-                                s.locale.t("已收录", "Added")
-                            } else {
-                                s.locale.t("+ 收录当前页", "+ Pin Current")
-                            })
-                            .font(ui_ty::MICRO)
-                            .color(if cur_in_sec {
-                                t.ai_on_accent
-                            } else {
-                                t.ink_secondary
-                            }),
-                        ),
-                )
-                .child(
-                    el().key(format!("sbc-sec-del-{}", sec.id))
-                        .size(20.0, 20.0)
-                        .radius(radius::XS)
-                        .center()
-                        .hover(t.danger_soft)
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |st: &mut AppState| st.delete_sidebar_section(&sid_del))
-                        .child(ic(&icons::CLOSE, sz::DESK_SM, t.ink_muted)),
-                ),
-        );
-    }
-
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(toggle_row(
-            "sbc-quick",
-            s.locale.t("快捷导航（搜索 / AI / 主页）", "Quick Nav"),
-            prefs.show_quick_nav,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.show_quick_nav = !p.show_quick_nav),
-        ))
-        .child(toggle_row(
-            "sbc-recent",
-            s.locale.t("「最近」栏目", "Recent"),
-            prefs.show_recent,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.show_recent = !p.show_recent),
-        ))
-        .child(toggle_row(
-            "sbc-fav",
-            s.locale.t("「收藏」栏目", "Favorites"),
-            prefs.show_favorites,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.show_favorites = !p.show_favorites),
-        ))
-        .child(toggle_row(
-            "sbc-priv",
-            s.locale.t("「私人空间」目录", "Private"),
-            prefs.show_private,
-            t,
-            |st| st.update_sidebar_prefs(|p| p.show_private = !p.show_private),
-        ))
-        .child(el().w_full().h(1.0).my(4.0).fill(t.divider))
-        .child(limit_row)
-        .child(width_row)
-        .child(el().w_full().h(1.0).my(4.0).fill(t.divider))
-        .child(sections_box)
+    super::sidebar_prefs_body(s, t)
 }
 
 pub(super) fn settings_ai_body(s: &AppState, t: &NotionTheme) -> El {
     let draft = &s.ai_settings;
     let is_openai = draft.provider == ProviderKind::OpenAiCompat;
+    let draft_endpoint = keychain::endpoint_for(draft.provider, &draft.base_url.text);
+    let saved_key = if draft_endpoint == keychain::route_key_endpoint(&s.ai.route) {
+        s.ai.route.api_key.as_deref().filter(|k| !k.is_empty())
+    } else {
+        None
+    };
     let mut body = col()
         .w_full()
         .gap(10.0)
@@ -409,13 +197,16 @@ pub(super) fn settings_ai_body(s: &AppState, t: &NotionTheme) -> El {
             t,
             |st| &mut st.ai_settings.model,
         ))
-        .child(settings_field(
+        .child(secret_field(
             "ais-key-input",
             s.locale.t("API Key（本地可留空）", "API Key (optional locally)"),
-            "sk-...",
+            secret_placeholder(s.locale, saved_key, "sk-..."),
             &draft.api_key,
+            s.ai_key_revealed,
             t,
+            s.locale,
             |st| &mut st.ai_settings.api_key,
+            |st: &mut AppState| st.ai_key_revealed = !st.ai_key_revealed,
         ))
         .child(keychain_status_badge(s, t))
         .child(toggle_row(
@@ -478,13 +269,20 @@ pub(super) fn settings_sync_body(s: &AppState, t: &NotionTheme) -> El {
             t,
             |st| &mut st.sync_endpoint_edit,
         ))
-        .child(settings_field(
+        .child(secret_field(
             "sync-token-input",
             s.locale.t("同步 Token（可选）", "Sync Token (Optional)"),
-            "RUNOTION_SYNCD_TOKEN",
+            secret_placeholder(
+                s.locale,
+                Some(s.sync_config.token.as_str()),
+                "RUNOTION_SYNCD_TOKEN",
+            ),
             &s.sync_token_edit,
+            s.sync_token_revealed,
             t,
+            s.locale,
             |st| &mut st.sync_token_edit,
+            |st: &mut AppState| st.sync_token_revealed = !st.sync_token_revealed,
         ))
         .child(toggle_row(
             "sync-auto-toggle",
@@ -508,9 +306,7 @@ pub(super) fn settings_sync_body(s: &AppState, t: &NotionTheme) -> El {
                         .border(1.0, t.border)
                         .hover(t.hover)
                         .cursor(Cursor::Pointer)
-                        .on_press(|st: &mut AppState| {
-                            let _ = st.export_local_backup();
-                        })
+                        .on_press(|st: &mut AppState| st.export_local_backup_with_feedback())
                         .child(
                             text(s.locale.t("导出备份", "Export Backup"))
                                 .font(ui_ty::MICRO)

@@ -106,6 +106,14 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
     }
 
+    // 页面目录大纲（桌面右上角悬浮卡，与其它 absolute 浮层同层，避免被侧栏/AI 栏裁剪）
+    if s.toc_open && s.nav_view == NavView::Page && !m.is_mobile() {
+        base = base.child(
+            el().absolute((m.width - 276.0).max(16.0), m.safe_top + 48.0)
+                .child(editor::toc_popover(s, &t)),
+        );
+    }
+
     // `⌘K` 全局搜索浮层（桌面：居中指令面板；手机：原生全屏搜索页）
     if s.palette_open {
         base = base.child(
@@ -142,7 +150,7 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             el().w_full()
                 .h_full()
                 .absolute(0.0, 0.0)
-                .child(overlays::ai_settings_overlay(s, &t)),
+                .child(overlays::ai_settings_overlay(s, &t, &m)),
         );
     }
 
@@ -162,7 +170,7 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             el().w_full()
                 .h_full()
                 .absolute(0.0, 0.0)
-                .child(overlays::import_sync_overlay(s, &t)),
+                .child(overlays::import_sync_overlay(s, &t, &m)),
         );
     }
 
@@ -192,7 +200,7 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             el().w_full()
                 .h_full()
                 .absolute(0.0, 0.0)
-                .child(overlays::sidebar_customize_overlay(s, &t)),
+                .child(overlays::sidebar_customize_overlay(s, &t, &m)),
         );
     }
 
@@ -279,6 +287,10 @@ fn desktop_shell(
     let mut shell = row()
         .w_full()
         .h_full()
+        .pt(m.safe_top)
+        .pb(m.safe_bottom)
+        .pl(m.safe_left)
+        .pr(m.safe_right)
         .fill(t.canvas)
         .child(sidebar_shell);
 
@@ -437,31 +449,40 @@ fn workspace_tab_bar(s: &AppState, t: &NotionTheme) -> El {
                 )),
         );
 
-    let mut tabs_row = row()
+    // 标签条改为横向滚动视口，标签数量很多时尾部标签与 `+` 仍可触达
+    let mut tabs_strip = row()
         .key("workspace-tabs-strip")
+        .w_full()
+        .h_full()
+        .gap(0.0)
+        .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true);
+
+    for tab in &s.tabs {
+        tabs_strip = tabs_strip.child(render_workspace_tab(s, tab, t));
+    }
+
+    let tabs_viewport = el()
+        .key("workspace-tabs-viewport")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h_full()
-        .gap(0.0)
-        .center_y();
+        .child(tabs_strip);
 
-    for tab in &s.tabs {
-        tabs_row = tabs_row.child(render_workspace_tab(s, tab, t));
-    }
-
-    // 右侧 `+` 新建标签页
-    tabs_row = tabs_row.child(
-        el().key("tab-new-btn")
-            .w(36.0)
-            .h_full()
-            .center()
-            .hover(t.hover)
-            .cursor(Cursor::Pointer)
-            .help(s.locale.t("新建标签页 (⌘T)", "New Tab (⌘T)"))
-            .on_press(|st: &mut AppState| st.open_blank_new_tab())
-            .child(ic(&icons::PLUS, sz::DESK_ITEM, t.ink_muted)),
-    );
+    // 右侧 `+` 新建标签页固定在滚动视口外
+    let new_tab_btn = el()
+        .key("tab-new-btn")
+        .w(36.0)
+        .h_full()
+        .shrink_by(0.0)
+        .center()
+        .hover(t.hover)
+        .cursor(Cursor::Pointer)
+        .help(s.locale.t("新建标签页 (⌘T)", "New Tab (⌘T)"))
+        .on_press(|st: &mut AppState| st.open_blank_new_tab())
+        .child(ic(&icons::PLUS, sz::DESK_ITEM, t.ink_muted));
 
     row()
         .key("workspace-tab-bar")
@@ -472,7 +493,8 @@ fn workspace_tab_bar(s: &AppState, t: &NotionTheme) -> El {
         .fill(t.sidebar)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .child(nav_group)
-        .child(tabs_row)
+        .child(tabs_viewport)
+        .child(new_tab_btn)
 }
 
 fn render_workspace_tab(s: &AppState, tab: &WorkspaceTab, t: &NotionTheme) -> El {

@@ -50,7 +50,14 @@ pub(super) fn render_table_view(
             el().child(text(prop.prop_type.icon()).font(ui_ty::MICRO).color(t.ink_muted))
         };
         let pid_sort = prop.id.clone();
-        let sort_indicator = if s.db_sort_prop_id.as_ref() == Some(&prop.id) {
+        // 未显式指定排序列时状态层默认按 Title 列排序，表头需显示同一生效列
+        let effective_sort_pid = s.db_sort_prop_id.clone().or_else(|| {
+            qr.properties
+                .iter()
+                .find(|p| p.prop_type == PropertyType::Title)
+                .map(|p| p.id.clone())
+        });
+        let sort_indicator = if effective_sort_pid.as_ref() == Some(&prop.id) {
             match s.db_sort_asc {
                 Some(true) => " ↑",
                 Some(false) => " ↓",
@@ -136,7 +143,10 @@ pub(super) fn render_table_view(
             ),
         );
     } else {
-        for r in &qr.rows {
+        let total_rows = qr.rows.len();
+        let row_limit = s.db_table_row_limit.max(50);
+        let shown_rows = total_rows.min(row_limit);
+        for r in qr.rows.iter().take(shown_rows) {
             let mut tr = row()
                 .key(format!("db-row-{}", r.page.id))
                 .w_full()
@@ -166,32 +176,55 @@ pub(super) fn render_table_view(
     }
 
     let db_add = db_id.clone();
+    let total_rows = qr.rows.len();
+    let shown_rows = total_rows.min(s.db_table_row_limit.max(50));
     let count_lbl = match locale {
-        Locale::ZhCn => format!("共 {} 条", qr.rows.len()),
-        Locale::EnUs => format!("{} rows", qr.rows.len()),
+        Locale::ZhCn => format!("共 {} 条", total_rows),
+        Locale::EnUs => format!("{} rows", total_rows),
     };
-    table.child(
-        row()
-            .key(format!("db-table-footer-{}", db_id))
-            .w_full()
-            .h(34.0)
-            .px(10.0)
-            .center_y()
-            .hover(t.hover)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut AppState| st.create_db_row_in_group(&db_add, None))
-            .child(
-                text(locale.t("+ 新建行", "+ New row"))
-                    .font(ui_ty::CAPTION)
-                    .color(t.ink_muted)
-                    .grow(1.0),
-            )
-            .child(
-                text(count_lbl)
+    let mut footer = row()
+        .key(format!("db-table-footer-{}", db_id))
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .center_y()
+        .child(
+            el().grow(1.0)
+                .h_full()
+                .center_y()
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState| st.create_db_row_in_group(&db_add, None))
+                .child(
+                    text(locale.t("+ 新建行", "+ New row"))
+                        .font(ui_ty::CAPTION)
+                        .color(t.ink_muted),
+                ),
+        );
+    if total_rows > shown_rows {
+        footer = footer.child(
+            el().key(format!("db-show-more-{}", db_id))
+                .h(22.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.surface_subtle)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| {
+                    st.db_table_row_limit = st.db_table_row_limit.saturating_add(100);
+                })
+                .child(
+                    text(match locale {
+                        Locale::ZhCn => format!("显示更多（{shown_rows}/{total_rows}）"),
+                        Locale::EnUs => format!("Show more ({shown_rows}/{total_rows})"),
+                    })
                     .font(ui_ty::MICRO)
-                    .color(t.ink_muted),
-            ),
-    )
+                    .color(t.blue),
+                ),
+        );
+    }
+    table.child(footer.child(text(count_lbl).font(ui_ty::MICRO).color(t.ink_muted)))
 }
 
 

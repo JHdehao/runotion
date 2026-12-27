@@ -105,11 +105,15 @@ pub(super) fn append_message_bubbles(
 
         // Citations 可点击来源芯片
         if !msg.citation_page_ids.is_empty() {
-            let mut cite_row = row().w_full().gap(6.0);
+            // 来源芯片放入横向滚动条并限制单枚最大宽度，长标题/多来源不再撑破气泡
+            let mut cite_row = row().w_full().gap(6.0).scroll_x();
             for (c_idx, (pid, title)) in msg.citation_page_ids.iter().enumerate() {
                 let target = pid.clone();
                 cite_row = cite_row.child(
                     el().key(format!("cite-{idx}-{c_idx}"))
+                        .max_w(220.0)
+                        .shrink()
+                        .min_w(0.0)
                         .px(8.0)
                         .py(4.0)
                         .radius(radius::PILL)
@@ -121,7 +125,8 @@ pub(super) fn append_message_bubbles(
                         .child(
                             text(format!("[{}] {title}", c_idx + 1))
                                 .font(ui_ty::MICRO)
-                                .color(t.ai_accent),
+                                .color(t.ai_accent)
+                                .truncate(),
                         ),
                 );
             }
@@ -149,7 +154,16 @@ pub(super) fn append_message_bubbles(
                         .hover(t.hover)
                         .cursor(Cursor::Pointer)
                         .on_press(move |st: &mut AppState| {
-                            let _ = st.insert_markdown_reply_to_active_page(&reply_for_insert);
+                            if st.insert_markdown_reply_to_active_page(&reply_for_insert) == 0 {
+                                st.status_toast = Some(
+                                    st.locale
+                                        .t(
+                                            "插入失败：请先打开目标页面并确认回复内容可解析",
+                                            "Insert failed: open a target page and check the reply content",
+                                        )
+                                        .to_string(),
+                                );
+                            }
                         })
                         .child(
                             text(s.locale.t("↳ 插入当前页", "↳ Insert to Page"))

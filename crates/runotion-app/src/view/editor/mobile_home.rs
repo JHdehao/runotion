@@ -6,6 +6,7 @@ use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text};
 use runotion_core::{Id, Page};
+use std::collections::HashMap;
 
 /// Notion 个人主页（桌面：简洁欢迎总览；移动端：Notion iOS 1:1 全屏工作区主屏，含最近卡片、收藏与完整页面树）
 pub fn home_view(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, system_dark: bool) -> El {
@@ -14,7 +15,7 @@ pub fn home_view(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, system_dark: 
     }
 
     let mut recent = row().w_full().gap(12.0);
-    for p in s.pages.iter().take(4) {
+    for p in s.recent_pages().into_iter().take(4) {
         let pid = p.id.clone();
         recent = recent.child(
             col()
@@ -83,7 +84,7 @@ pub fn home_view(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, system_dark: 
                     .fill(t.surface_subtle)
                     .hover(t.hover)
                     .cursor(Cursor::Pointer)
-                    .on_press(|st: &mut AppState| st.nav_view = NavView::Page)
+                    .on_press(|st: &mut AppState| st.navigate_to_view(NavView::Page))
                     .child(
                         text(s.locale.t("← 返回页面", "← Back to Page"))
                             .font(ui_ty::MICRO)
@@ -141,7 +142,7 @@ pub fn home_view(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, system_dark: 
                             .fill(t.ai_soft)
                             .border(1.0, t.ai_border)
                             .cursor(Cursor::Pointer)
-                            .on_press(|st: &mut AppState| st.nav_view = NavView::AiHome)
+                            .on_press(|st: &mut AppState| st.navigate_to_view(NavView::AiHome))
                             .child(ic(&icons::SPARKLE, 26.0, t.ai_accent))
                             .child(
                                 col()
@@ -223,7 +224,10 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
                 .center()
                 .hover(t.hover)
                 .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.trash_open = !st.trash_open)
+                .on_press(|st: &mut AppState| {
+                    st.trash_open = !st.trash_open;
+                    st.trash_confirm_id = None;
+                })
                 .child(ic(&icons::TRASH, sz::MOB_NAV, t.ink_muted)),
         )
         .child(
@@ -435,8 +439,22 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
                 ),
         );
         if !collapsed {
+            let mut children_by_parent: HashMap<Option<Id>, Vec<&Page>> = HashMap::new();
+            for p in &s.pages {
+                children_by_parent
+                    .entry(p.parent_id.clone())
+                    .or_default()
+                    .push(p);
+            }
             let mut tree_rows: Vec<El> = Vec::new();
-            collect_mobile_page_tree(s, None, 0, t, &mut tree_rows);
+            collect_mobile_page_tree(
+                s,
+                &children_by_parent,
+                None,
+                0,
+                t,
+                &mut tree_rows,
+            );
             let mut card = col()
                 .w_full()
                 .radius(radius::LG)
@@ -451,6 +469,8 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
     }
 
     // 4. 用户自定义板块
+    let page_by_id: HashMap<&str, &Page> =
+        s.pages.iter().map(|p| (p.id.as_str(), p)).collect();
     for custom in &s.sidebar_prefs.custom_sections {
         let sid_toggle = custom.id.clone();
         let mut sec = col().w_full().gap(6.0).child(
@@ -481,7 +501,7 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
                 .border(1.0, t.border);
             let mut idx = 0usize;
             for raw_pid in &custom.page_ids {
-                if let Some(p) = s.pages.iter().find(|x| x.id.as_str() == raw_pid) {
+                if let Some(p) = page_by_id.get(raw_pid.as_str()).copied() {
                     card = card.child(mobile_page_list_row(
                         s,
                         p,
@@ -523,25 +543,34 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
 
 fn collect_mobile_page_tree(
     s: &AppState,
+    children_by_parent: &HashMap<Option<Id>, Vec<&Page>>,
     parent: Option<&Id>,
     depth: usize,
     t: &NotionTheme,
     out: &mut Vec<El>,
 ) {
-    let children: Vec<&Page> = s
-        .pages
-        .iter()
-        .filter(|p| p.parent_id.as_ref() == parent)
-        .collect();
+    let key = parent.cloned();
+    let Some(children) = children_by_parent.get(&key) else {
+        return;
+    };
     for p in children {
-        let has_kids = s.pages.iter().any(|c| c.parent_id.as_ref() == Some(&p.id));
+        let has_kids = children_by_parent
+            .get(&Some(p.id.clone()))
+            .is_some_and(|v| !v.is_empty());
         let expanded = s.expanded_pages.contains(&p.id);
         let top_div = !out.is_empty();
         out.push(mobile_page_list_row(
             s, p, depth, has_kids, expanded, top_div, "mob-tree", t,
         ));
         if has_kids && expanded {
-            collect_mobile_page_tree(s, Some(&p.id), depth + 1, t, out);
+            collect_mobile_page_tree(
+                s,
+                children_by_parent,
+                Some(&p.id),
+                depth + 1,
+                t,
+                out,
+            );
         }
     }
 }

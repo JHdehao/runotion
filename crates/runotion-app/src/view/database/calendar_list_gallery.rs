@@ -1,6 +1,7 @@
 //! 数据库日历（Calendar）、列表（List）与画廊（Gallery）视图
 
 use super::{option_color, tag_pill};
+use crate::i18n::Locale;
 use crate::state::AppState;
 use crate::theme::{NotionTheme, radius, ui_ty};
 use crate::viewport::LayoutMetrics;
@@ -8,6 +9,7 @@ use rune::{Cursor, El, col, el, row, text};
 use runotion_core::{
     DatabaseQueryResult, Id, PropertyType, PropertyValue, month_calendar_grid, parse_iso_ymd,
 };
+use std::collections::HashMap;
 
 pub(super) fn render_calendar_view(
     s: &AppState,
@@ -24,13 +26,24 @@ pub(super) fn render_calendar_view(
         .find(|p| p.prop_type == PropertyType::Date);
     let (first_wd, days_in_month) = month_calendar_grid(year, month);
 
+    const MONTHS_EN: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August",
+        "September", "October", "November", "December",
+    ];
+    let month_title = match s.locale {
+        Locale::ZhCn => format!("{year} 年 {month:02} 月"),
+        Locale::EnUs => format!(
+            "{} {year}",
+            MONTHS_EN[(month.clamp(1, 12) - 1) as usize]
+        ),
+    };
     let nav = row()
         .w_full()
         .pb(8.0)
         .gap(8.0)
         .center_y()
         .child(
-            text(format!("{year} 年 {month:02} 月"))
+            text(month_title)
                 .font(ui_ty::WORKSPACE)
                 .color(t.ink)
                 .grow(1.0),
@@ -61,7 +74,11 @@ pub(super) fn render_calendar_view(
                 .hover(t.hover)
                 .cursor(Cursor::Pointer)
                 .on_press(|st: &mut AppState| st.step_db_calendar_month(-1))
-                .child(text("‹ 上月").font(ui_ty::MICRO).color(t.ink_secondary)),
+                .child(
+                    text(s.locale.t("‹ 上月", "‹ Prev"))
+                        .font(ui_ty::MICRO)
+                        .color(t.ink_secondary),
+                ),
         )
         .child(
             el().key("cal-next")
@@ -73,11 +90,19 @@ pub(super) fn render_calendar_view(
                 .hover(t.hover)
                 .cursor(Cursor::Pointer)
                 .on_press(|st: &mut AppState| st.step_db_calendar_month(1))
-                .child(text("下月 ›").font(ui_ty::MICRO).color(t.ink_secondary)),
+                .child(
+                    text(s.locale.t("下月 ›", "Next ›"))
+                        .font(ui_ty::MICRO)
+                        .color(t.ink_secondary),
+                ),
         );
 
     let mut week_hdr = row().w_full().fill(t.surface_subtle);
-    for wd in ["日", "一", "二", "三", "四", "五", "六"] {
+    let weekdays: [&str; 7] = match s.locale {
+        Locale::ZhCn => ["日", "一", "二", "三", "四", "五", "六"],
+        Locale::EnUs => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+    };
+    for wd in weekdays {
         week_hdr = week_hdr.child(
             el().grow(1.0)
                 .h(26.0)
@@ -90,6 +115,24 @@ pub(super) fn render_calendar_view(
     let total_cells = first_wd + days_in_month;
     let weeks = total_cells.div_ceil(7);
     let cell_h = if m.is_mobile() { 68.0 } else { 96.0 };
+
+    // 一次性按 (年, 月, 日) 预分桶，避免每个日历格子重复遍历全部行并重复解析日期/分配字符串
+    let events_by_day: HashMap<(i32, u32, u32), Vec<usize>> = {
+        let mut buckets: HashMap<(i32, u32, u32), Vec<usize>> = HashMap::new();
+        if let Some(dp) = date_prop {
+            for (idx, item) in qr.rows.iter().enumerate() {
+                let date_txt = item
+                    .values
+                    .get(&dp.id)
+                    .map(PropertyValue::display_text)
+                    .unwrap_or_default();
+                if let Some(ymd) = parse_iso_ymd(&date_txt) {
+                    buckets.entry(ymd).or_default().push(idx);
+                }
+            }
+        }
+        buckets
+    };
 
     let mut grid = col()
         .key("db-calendar-view")
@@ -146,36 +189,32 @@ pub(super) fn render_calendar_view(
                                 .child(text("+").font(ui_ty::MICRO).color(t.ink_muted)),
                         ),
                 );
-                if let Some(dp) = date_prop {
-                    for item in &qr.rows {
-                        let date_txt = item
-                            .values
-                            .get(&dp.id)
-                            .map(PropertyValue::display_text)
-                            .unwrap_or_default();
-                        if parse_iso_ymd(&date_txt) == Some((year, month, dn)) {
-                            let db_c = db_id.clone();
-                            let rid = item.page.id.clone();
-                            cell = cell.child(
-                                el().key(format!("cal-ev-{}", item.page.id))
-                                    .w_full()
-                                    .px(5.0)
-                                    .py(3.0)
-                                    .radius(radius::XS)
-                                    .fill(t.blue_soft)
-                                    .hover(t.active)
-                                    .cursor(Cursor::Pointer)
-                                    .on_press(move |st: &mut AppState| {
-                                        st.open_row_peek(&db_c, &rid);
-                                    })
-                                    .child(
-                                        text(item.page.title.as_str())
-                                            .font(ui_ty::MICRO)
-                                            .color(t.ink)
-                                            .truncate(),
-                                    ),
-                            );
-                        }
+                if let Some(day_rows) = events_by_day.get(&(year, month, dn)) {
+                    for &idx in day_rows {
+                        let Some(item) = qr.rows.get(idx) else {
+                            continue;
+                        };
+                        let db_c = db_id.clone();
+                        let rid = item.page.id.clone();
+                        cell = cell.child(
+                            el().key(format!("cal-ev-{}", item.page.id))
+                                .w_full()
+                                .px(5.0)
+                                .py(3.0)
+                                .radius(radius::XS)
+                                .fill(t.blue_soft)
+                                .hover(t.active)
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |st: &mut AppState| {
+                                    st.open_row_peek(&db_c, &rid);
+                                })
+                                .child(
+                                    text(item.page.title.as_str())
+                                        .font(ui_ty::MICRO)
+                                        .color(t.ink)
+                                        .truncate(),
+                                ),
+                        );
                     }
                 }
             }

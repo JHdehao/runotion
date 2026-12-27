@@ -144,6 +144,95 @@ pub(super) fn settings_field(
 }
 
 
+/// 密钥脱敏摘要：仅暴露末 4 位，不把已存密钥完整回显到界面
+pub(super) fn masked_secret_hint(secret: &str) -> String {
+    let trimmed = secret.trim();
+    let count = trimmed.chars().count();
+    if count == 0 {
+        return String::new();
+    }
+    if count <= 4 {
+        return "••••".to_string();
+    }
+    let tail: String = trimmed.chars().skip(count - 4).collect();
+    format!("••••{tail}")
+}
+
+/// 密钥输入框占位文案：已存在密钥时展示脱敏摘要并提示留空不修改
+pub(super) fn secret_placeholder(locale: Locale, saved: Option<&str>, empty_hint: &str) -> String {
+    match saved.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) => format!(
+            "{} {} · {}",
+            locale.t("已保存", "Saved"),
+            masked_secret_hint(secret),
+            locale.t("留空不修改", "leave blank to keep"),
+        ),
+        None => empty_hint.to_string(),
+    }
+}
+
+/// 掩码密钥输入框（默认隐藏，可显隐切换；不预填已持久化密钥）
+#[allow(clippy::too_many_arguments)]
+pub(super) fn secret_field(
+    key: &'static str,
+    label: &str,
+    placeholder: String,
+    edit: &rune::TextEdit,
+    reveal: bool,
+    t: &NotionTheme,
+    locale: Locale,
+    accessor: impl Fn(&mut AppState) -> &mut rune::TextEdit + 'static,
+    toggle_reveal: impl Fn(&mut AppState) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            el().grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(radius::MD)
+                .fill(t.surface_subtle)
+                .border(1.0, t.border)
+                .child(
+                    text_input(edit, ui_ty::SIDEBAR_ITEM)
+                        .key(key)
+                        .label(label)
+                        .placeholder(placeholder, t.ink_placeholder)
+                        .color(t.ink)
+                        .w_full()
+                        .secure()
+                        .revealed(reveal)
+                        .on_edit(accessor),
+                ),
+        )
+        .child(
+            el().key(format!("{key}-reveal"))
+                .h(30.0)
+                .px(10.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.surface_subtle)
+                .border(1.0, t.border)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .help(locale.t("切换显示/隐藏", "Toggle visibility"))
+                .on_press(toggle_reveal)
+                .child(
+                    text(if reveal {
+                        locale.t("隐藏", "Hide")
+                    } else {
+                        locale.t("显示", "Show")
+                    })
+                    .font(ui_ty::MICRO)
+                    .color(t.ink_secondary),
+                ),
+        )
+}
+
 pub(super) fn effort_pill(
     key: &'static str,
     effort: ReasoningEffort,

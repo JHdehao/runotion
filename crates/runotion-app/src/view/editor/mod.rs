@@ -1,28 +1,32 @@
 //! 1:1 Notion 页面工作区与编辑器子模块（正文块、图片块、菜单/内联 AI、桌面与移动端主页）
 
 mod blocks;
+mod header;
 mod image;
 mod menus;
 mod mobile_home;
 mod rich_blocks;
+mod toolbar;
 
 pub use mobile_home::home_view;
 
 use crate::state::media::{CachedImage, find_cover_file_rel};
-use crate::state::{AiPanelMode, AppState, NavView};
+use crate::state::AppState;
 use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
 use blocks::render_block_row;
+use header::{empty_workspace_view, small_ghost_action, top_breadcrumb_bar};
 use menus::{
     block_action_menu, inline_ai_bar, mobile_editor_accessory_bar, slash_menu_popover,
     wikilink_menu_popover,
 };
 use rune::{
-    Cursor, El, FileDialogOptions, Icon, ScrollSpec, SurfaceFit, Tx, col, el, row, text,
-    text_input,
+    Cursor, El, FileDialogOptions, ScrollSpec, SurfaceFit, Tx, col, el, row, text, text_input,
 };
-use runotion_core::{BlockKind, Page, PageCover, PageKind};
+use runotion_core::{Block, BlockKind, Id, PageCover, PageKind};
+use std::collections::HashMap;
+use toolbar::{backlinks_panel, inline_format_toolbar};
 
 pub fn page_workspace_view(
     s: &AppState,
@@ -86,7 +90,7 @@ pub fn page_workspace_view(
                     Some("📝") => Some("✦".to_string()),
                     Some("✦") => Some("🚀".to_string()),
                     Some("🚀") => Some("🧠".to_string()),
-                    _ => None,
+                    _ => Some("📝".to_string()),
                 };
                 st.set_active_icon(next);
             },
@@ -111,7 +115,10 @@ pub fn page_workspace_view(
                             id: "notion-sky".to_string(),
                         })
                     }
-                    _ => None,
+                    Some(PageCover::Gradient { id }) if id == "notion-sky" => None,
+                    _ => Some(PageCover::Gradient {
+                        id: "notion-warm".to_string(),
+                    }),
                 };
                 st.set_active_cover(next);
             },
@@ -208,15 +215,16 @@ pub fn page_workspace_view(
             }),
     );
 
-    // 块树正文流（跳过已被 ColumnList 双栏容器消费的子孙块）
+    // 块树正文流（跳过已被 ColumnList 双栏容器消费的子孙块；按 ID 建索引避免逐块 O(n²) 查找）
     let flat = s.visible_flat_blocks();
     let column_owned_ids = blocks::collect_column_descendant_ids(&s.active_blocks);
+    let block_by_id: HashMap<&Id, &Block> = s.active_blocks.iter().map(|b| (&b.id, b)).collect();
     let mut blocks_col = col().w_full().pt(12.0).gap(2.0);
     for item in &flat {
         if column_owned_ids.contains(&item.block_id) {
             continue;
         }
-        if let Some(block) = s.active_blocks.iter().find(|b| b.id == item.block_id) {
+        if let Some(block) = block_by_id.get(&item.block_id) {
             blocks_col = blocks_col.child(render_block_row(s, block, item, &typo, t, m));
 
             // 若当前块激活了 Inline AI，在块正下方嵌入 Notion 紫光内联命令条与 Diff 预览（与正文左缘齐平）
@@ -251,7 +259,7 @@ pub fn page_workspace_view(
                 blocks_col = blocks_col.child(
                     el().w_full()
                         .pl(gutter_pl)
-                        .child(block_action_menu(&block.id, t)),
+                        .child(block_action_menu(&block.id, t, s.locale)),
                 );
             }
         }
@@ -323,14 +331,7 @@ pub fn page_workspace_view(
         .child(topbar)
         .child(scroll_area);
 
-    // 右上角浮动目录大纲卡片（长文档一键定位 H1–H3 标题块）
-    if s.toc_open && !m.is_mobile() {
-        root = root.child(
-            el().absolute((m.width - 278.0).max(16.0), 48.0)
-                .child(page_toc_popover(s, t)),
-        );
-    }
-
+    // 页面目录大纲卡片已提升到 root_view 浮层（与侧栏/AI 栏同坐标空间），见 view::root_view
     // 移动端软键盘上方块工具条：仅在软键盘弹起或正文/标题聚焦编辑态显现，阅读态彻底隐藏避免双层底栏割裂
     let mobile_editing = m.keyboard_inset > 0.0
         || s.title_edit.focused
@@ -343,350 +344,7 @@ pub fn page_workspace_view(
 }
 
 
-fn inline_format_toolbar(s: &AppState, t: &NotionTheme) -> El {
-    let fmt_btn = |key: &'static str, label: &'static str, marker: &'static str, help: &'static str| {
-        el().key(key)
-            .h(24.0)
-            .px(7.0)
-            .radius(radius::XS)
-            .center()
-            .fill(t.surface_subtle)
-            .border(1.0, t.border)
-            .hover(t.hover)
-            .cursor(Cursor::Pointer)
-            .help(help)
-            .on_press(move |st: &mut AppState| {
-                let _ = st.toggle_inline_format(marker);
-            })
-            .child(text(label).font(ui_ty::MICRO).color(t.ink_secondary))
-    };
-    row()
-        .key("inline-fmt-toolbar")
-        .gap(4.0)
-        .center_y()
-        .child(fmt_btn(
-            "fmt-bold",
-            "B",
-            "**",
-            s.locale.t("加粗 (⌘B / Ctrl+B)", "Bold (⌘B / Ctrl+B)"),
-        ))
-        .child(fmt_btn(
-            "fmt-italic",
-            "I",
-            "*",
-            s.locale.t("斜体 (⌘I / Ctrl+I)", "Italic (⌘I / Ctrl+I)"),
-        ))
-        .child(fmt_btn(
-            "fmt-code",
-            "</>",
-            "`",
-            s.locale.t("行内代码 (⌘E / Ctrl+E)", "Inline Code (⌘E / Ctrl+E)"),
-        ))
-        .child(fmt_btn(
-            "fmt-strike",
-            "S",
-            "~~",
-            s.locale.t("删除线 (⌘⇧S)", "Strikethrough (⌘⇧S)"),
-        ))
-}
-
-fn backlinks_panel(s: &AppState, t: &NotionTheme) -> El {
-    let count = s.active_backlinks.len();
-    let header_title = match s.locale {
-        crate::i18n::Locale::ZhCn => format!("反向链接 · {count}"),
-        crate::i18n::Locale::EnUs => format!("Backlinks · {count}"),
-    };
-    let mut panel = col()
-        .key("page-backlinks-panel")
-        .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(8.0)
-        .radius(radius::MD)
-        .fill(t.surface_subtle)
-        .border(1.0, t.border)
-        .child(
-            row()
-                .key("page-backlinks-toggle")
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| st.backlinks_open = !st.backlinks_open)
-                .child(
-                    text(if s.backlinks_open { "▾" } else { "▸" })
-                        .font(ui_ty::MICRO)
-                        .color(t.ink_muted),
-                )
-                .child(text(header_title).font(ui_ty::SIDEBAR_ACTIVE).color(t.ink_secondary)),
-        );
-
-    if s.backlinks_open {
-        for hit in &s.active_backlinks {
-            let target_id = hit.source_page_id.clone();
-            panel = panel.child(
-                col()
-                    .key(format!("backlink-{}", hit.source_page_id))
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .gap(2.0)
-                    .radius(radius::SM)
-                    .fill(t.surface)
-                    .border(1.0, t.border)
-                    .hover(t.hover)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.open_page_from_sidebar(&target_id))
-                    .child(
-                        text(hit.source_title.as_str())
-                            .font(ui_ty::BTN)
-                            .color(t.blue)
-                            .truncate(),
-                    )
-                    .child(
-                        text(hit.snippet.as_str())
-                            .font(ui_ty::MICRO)
-                            .color(t.ink_muted)
-                            .truncate(),
-                    ),
-            );
-        }
-    }
-    panel
-}
-
-fn top_breadcrumb_bar(s: &AppState, page: &Page, t: &NotionTheme, m: &LayoutMetrics) -> El {
-    let mut left = row().center_y().gap(6.0).grow(1.0).shrink().min_w(0.0);
-
-    if m.is_mobile() {
-        // Notion iOS 详情页顶栏：左上角标准 iOS 返回箭头返回工作区主页，不弹桌面窄抽屉
-        left = left
-            .child(
-                el().key("top-open-sb")
-                    .size(38.0, 38.0)
-                    .radius(radius::SM)
-                    .center()
-                    .hover(t.hover)
-                    .cursor(Cursor::Pointer)
-                    .help(s.locale.t("返回主页", "Back to Home"))
-                    .on_press(|st: &mut AppState| {
-                        st.style_popover_open = false;
-                        st.navigate_to_view(NavView::Home);
-                    })
-                    .child(ic(&icons::CHEVRON_LEFT, 24.0, t.ink)),
-            )
-            .child(
-                text(if page.title.is_empty() {
-                    s.locale.t("无标题", "Untitled")
-                } else {
-                    page.title.as_str()
-                })
-                .font(ui_ty::SIDEBAR_ACTIVE)
-                .color(t.ink)
-                .truncate()
-                .grow(1.0)
-                .shrink(),
-            );
-    } else {
-        if !s.sidebar_open {
-            left = left.child(
-                el().key("top-open-sb")
-                    .size(28.0, 28.0)
-                    .radius(radius::SM)
-                    .center()
-                    .hover(t.hover)
-                    .cursor(Cursor::Pointer)
-                    .help("展开侧栏")
-                    .on_press(|st: &mut AppState| {
-                        st.sidebar_open = true;
-                    })
-                    .child(crate::view::sidebar_toggle_icon(t.ink_secondary)),
-            );
-        }
-
-        // 渲染面包屑链（最多溯源 4 级防溢出）
-        let mut chain: Vec<&Page> = vec![page];
-        let mut cur_parent = page.parent_id.as_ref();
-        let mut guard = 0;
-        while let Some(pid) = cur_parent
-            && guard < 4
-        {
-            if let Some(p) = s.pages.iter().find(|x| &x.id == pid) {
-                chain.push(p);
-                cur_parent = p.parent_id.as_ref();
-            } else {
-                break;
-            }
-            guard += 1;
-        }
-        chain.reverse();
-
-        for (idx, p) in chain.iter().enumerate() {
-            if idx > 0 {
-                left = left.child(text("/").font(ui_ty::BREADCRUMB).color(t.ink_muted));
-            }
-            let pid = p.id.clone();
-            let label = format!(
-                "{}{}",
-                p.icon
-                    .as_deref()
-                    .map(|i| format!("{i} "))
-                    .unwrap_or_default(),
-                if p.title.is_empty() {
-                    s.locale.t("无标题", "Untitled")
-                } else {
-                    p.title.as_str()
-                }
-            );
-            left = left.child(
-                el().key(format!("bc-{}", p.id))
-                    .px(6.0)
-                    .py(3.0)
-                    .radius(radius::SM)
-                    .hover(t.hover)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |st: &mut AppState| st.select_page(&pid))
-                    .child(
-                        text(label)
-                            .font(ui_ty::BREADCRUMB)
-                            .color(if idx + 1 == chain.len() {
-                                t.ink
-                            } else {
-                                t.ink_secondary
-                            })
-                            .truncate(),
-                    ),
-            );
-        }
-    }
-
-    let mut right = row().center_y().gap(4.0).shrink();
-    if let Some(toast) = &s.status_toast
-        && !m.is_mobile()
-    {
-        right = right.child(
-            el().px(8.0)
-                .py(3.0)
-                .radius(radius::SM)
-                .fill(t.surface_subtle)
-                .child(
-                    text(toast.as_str())
-                        .font(ui_ty::MICRO)
-                        .color(t.ink_secondary),
-                ),
-        );
-    }
-
-    let top_btn_sz = if m.is_mobile() { 38.0 } else { 30.0 };
-    let top_ic_sz = if m.is_mobile() {
-        sz::MOB_NAV
-    } else {
-        sz::DESK_ACTION
-    };
-    if !m.is_mobile() && page.kind == PageKind::Page {
-        right = right.child(
-            el().key("top-toc-btn")
-                .size(top_btn_sz, top_btn_sz)
-                .radius(radius::SM)
-                .center()
-                .fill(if s.toc_open {
-                    t.active
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover(t.hover)
-                .cursor(Cursor::Pointer)
-                .help(s.locale.t("页面目录大纲", "Page Outline (TOC)"))
-                .on_press(|st: &mut AppState| {
-                    st.toc_open = !st.toc_open;
-                    if st.toc_open {
-                        st.style_popover_open = false;
-                    }
-                })
-                .child(text("☰").font(ui_ty::BTN).color(t.ink_secondary)),
-        );
-    }
-    right = right.child(
-        el().key("top-fav")
-            .size(top_btn_sz, top_btn_sz)
-            .radius(radius::SM)
-            .center()
-            .hover(t.hover)
-            .cursor(Cursor::Pointer)
-            .help("收藏此页")
-            .on_press(|st: &mut AppState| st.toggle_favorite_active())
-            .child(ic(
-                if page.is_favorite {
-                    &icons::STAR_FILLED
-                } else {
-                    &icons::STAR
-                },
-                top_ic_sz,
-                if page.is_favorite {
-                    t.star_gold
-                } else {
-                    t.ink_muted
-                },
-            )),
-    );
-    if !m.is_mobile() {
-        right = right.child(
-            row()
-                .key("top-ai-toggle")
-                .h(30.0)
-                .px(10.0)
-                .gap(5.0)
-                .radius(radius::SM)
-                .center_y()
-                .fill(if s.ai_mode == AiPanelMode::SidePanel {
-                    t.ai_soft
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover(t.ai_soft)
-                .cursor(Cursor::Pointer)
-                .help("打开/关闭 Runotion AI 侧栏 (⌘J)")
-                .on_press(|st: &mut AppState| {
-                    st.ai_mode = if st.ai_mode == AiPanelMode::SidePanel {
-                        AiPanelMode::Closed
-                    } else {
-                        AiPanelMode::SidePanel
-                    };
-                })
-                .child(ic(&icons::SPARKLE, sz::DESK_SM, t.ai_accent))
-                .child(text("AI").font(ui_ty::BTN).color(t.ai_accent)),
-        );
-    }
-    right = right.child(
-        el().key("top-more")
-            .size(top_btn_sz, top_btn_sz)
-            .radius(radius::SM)
-            .center()
-            .fill(if s.style_popover_open {
-                t.active
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .hover(t.hover)
-            .cursor(Cursor::Pointer)
-            .help("页面样式与更多操作")
-            .on_press(|st: &mut AppState| st.style_popover_open = !st.style_popover_open)
-            .child(ic(&icons::MORE_HORIZONTAL, top_ic_sz, t.ink_secondary)),
-    );
-
-    row()
-        .w_full()
-        .h(if m.is_mobile() { 48.0 } else { 44.0 })
-        .px(12.0)
-        .center_y()
-        .gap(8.0)
-        .fill(t.canvas)
-        .child(left)
-        .child(right)
-}
-
-
-fn page_toc_popover(s: &AppState, t: &NotionTheme) -> El {
+pub fn toc_popover(s: &AppState, t: &NotionTheme) -> El {
     let headings: Vec<(runotion_core::Id, u8, String)> = s
         .active_blocks
         .iter()
@@ -787,85 +445,3 @@ fn page_toc_popover(s: &AppState, t: &NotionTheme) -> El {
         )
         .child(list)
 }
-
-fn small_ghost_action(
-    key: &'static str,
-    glyph: &'static Icon,
-    label: &str,
-    t: &NotionTheme,
-    on_press: impl Fn(&mut AppState) + 'static,
-) -> El {
-    row()
-        .key(key)
-        .h(26.0)
-        .px(8.0)
-        .gap(5.0)
-        .radius(radius::SM)
-        .center_y()
-        .hover(t.hover)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(ic(glyph, sz::DESK_SM, t.ink_muted))
-        .child(text(label).font(ui_ty::CAPTION).color(t.ink_muted))
-}
-
-
-fn empty_workspace_view(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) -> El {
-    let mut root = col().w_full().h_full().fill(t.canvas);
-    if m.is_mobile() || !s.sidebar_open {
-        let is_mob = m.is_mobile();
-        root = root.child(
-            row()
-                .w_full()
-                .h(44.0)
-                .px(12.0)
-                .center_y()
-                .child(
-                    el().key("empty-open-sb")
-                        .size(28.0, 28.0)
-                        .radius(radius::SM)
-                        .center()
-                        .hover(t.hover)
-                        .cursor(Cursor::Pointer)
-                        .help("展开侧栏 (⌘\\)")
-                        .on_press(move |st: &mut AppState| {
-                            if is_mob {
-                                st.mobile_drawer_open = !st.mobile_drawer_open;
-                            } else {
-                                st.sidebar_open = true;
-                            }
-                        })
-                        .child(crate::view::sidebar_toggle_icon(t.ink_secondary)),
-                ),
-        );
-    }
-    root.child(
-        col()
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(12.0)
-            .child(
-                text(s.locale.t("暂无打开的页面", "No page open"))
-                    .font(ui_ty::WORKSPACE)
-                    .color(t.ink_muted),
-            )
-            .child(
-                el().key("empty-new-page")
-                    .h(34.0)
-                    .px(14.0)
-                    .radius(radius::MD)
-                    .center()
-                    .fill(t.blue)
-                    .hover(t.blue_hover)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|st: &mut AppState| st.create_new_page(None))
-                    .child(
-                        text(s.locale.t("+ 新建第一篇页面", "+ New Page"))
-                            .font(ui_ty::BTN)
-                            .color(t.ink_inverse),
-                    ),
-            ),
-    )
-}
-

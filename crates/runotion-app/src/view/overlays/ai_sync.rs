@@ -1,21 +1,30 @@
 //! AI 模型设置、快捷模型切换、以及导入与同步浮层
 
 use super::{
-    effort_label, effort_pill, keychain_status_badge, preset_card, settings_field, toggle_row,
+    effort_label, effort_pill, keychain_status_badge, preset_card, secret_field,
+    secret_placeholder, settings_field, toggle_row,
 };
 use crate::i18n::Locale;
+use crate::state::keychain;
 use crate::state::AppState;
 use crate::theme::{NotionTheme, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
-use rune::{Cursor, El, FileDialogOptions, Tx, col, el, row, text, text_input};
+use crate::viewport::LayoutMetrics;
+use rune::{Cursor, El, FileDialogOptions, ScrollSpec, Tx, col, el, row, text, text_input};
 use runotion_agent::{ProviderKind, ReasoningEffort};
 
 /// AI 模型与代理设置浮层（预设切换、端点/模型/密钥编辑、Agentic 写库开关）
-pub fn ai_settings_overlay(s: &AppState, t: &NotionTheme) -> El {
+pub fn ai_settings_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) -> El {
     let draft = &s.ai_settings;
     let is_local = draft.provider == ProviderKind::OpenAiCompat
-        && (draft.base_url.text.contains("127.0.0.1") || draft.base_url.text.contains("localhost"));
+        && keychain::is_local_endpoint(&draft.base_url.text);
     let is_anthropic = draft.provider == ProviderKind::Anthropic;
+    let draft_endpoint = keychain::endpoint_for(draft.provider, &draft.base_url.text);
+    let saved_key = if draft_endpoint == keychain::route_key_endpoint(&s.ai.route) {
+        s.ai.route.api_key.as_deref().filter(|k| !k.is_empty())
+    } else {
+        None
+    };
     let is_openai = !is_local && !is_anthropic;
 
     let mut body = col()
@@ -81,13 +90,16 @@ pub fn ai_settings_overlay(s: &AppState, t: &NotionTheme) -> El {
             t,
             |st| &mut st.ai_settings.model,
         ))
-        .child(settings_field(
+        .child(secret_field(
             "ai-set-key",
             s.locale.t("API Key（本地模型可留空）", "API Key (optional locally)"),
-            "sk-...",
+            secret_placeholder(s.locale, saved_key, "sk-..."),
             &draft.api_key,
+            s.ai_key_revealed,
             t,
+            s.locale,
             |st| &mut st.ai_settings.api_key,
+            |st: &mut AppState| st.ai_key_revealed = !st.ai_key_revealed,
         ))
         .child(keychain_status_badge(s, t))
         .child(el().w_full().h(1.0).fill(t.divider))
@@ -169,10 +181,14 @@ pub fn ai_settings_overlay(s: &AppState, t: &NotionTheme) -> El {
                 ),
         );
 
+    let avail_h = (m.height - m.safe_top - m.bottom_clearance() - 32.0).max(0.0);
+    let modal_max_h = avail_h.min(680.0);
+    let body_max_h = (modal_max_h - 104.0).max(48.0);
     let modal = col()
         .key("ai-settings-modal")
         .w_full()
         .max_w(468.0)
+        .max_h(modal_max_h)
         .radius(radius::XL)
         .fill(t.surface)
         .border(1.0, t.border_strong)
@@ -203,14 +219,28 @@ pub fn ai_settings_overlay(s: &AppState, t: &NotionTheme) -> El {
                         .child(ic(&icons::CLOSE, sz::DESK_ITEM, t.ink_muted)),
                 ),
         )
-        .child(body)
+        .child(
+            col()
+                .key("ai-settings-body-scroll")
+                .w_full()
+                .max_h(body_max_h)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(body),
+        )
         .child(footer);
 
     col()
         .key("ai-settings-backdrop")
         .w_full()
         .h_full()
-        .pt(68.0)
+        .pt(if m.is_mobile() {
+            m.safe_top + 16.0
+        } else {
+            68.0
+        })
+        .pb(m.bottom_clearance())
         .px(16.0)
         .center_y()
         .fill(t.backdrop)
@@ -225,7 +255,7 @@ pub fn ai_settings_overlay(s: &AppState, t: &NotionTheme) -> El {
 
 
 /// Phase 4：Markdown / Notion 导入 + Tailscale 多端同步设置浮层
-pub fn import_sync_overlay(s: &AppState, t: &NotionTheme) -> El {
+pub fn import_sync_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) -> El {
     let mut sync_sec = col()
         .w_full()
         .gap(10.0)
@@ -266,15 +296,22 @@ pub fn import_sync_overlay(s: &AppState, t: &NotionTheme) -> El {
             t,
             |st| &mut st.sync_endpoint_edit,
         ))
-        .child(settings_field(
+        .child(secret_field(
             "sync-token-input",
             s.locale
                 .t("共享同步 Token（可选）", "Shared Sync Token (optional)"),
-            s.locale
-                .t("与 RUNOTION_SYNCD_TOKEN 一致", "Same as RUNOTION_SYNCD_TOKEN"),
+            secret_placeholder(
+                s.locale,
+                Some(s.sync_config.token.as_str()),
+                s.locale
+                    .t("与 RUNOTION_SYNCD_TOKEN 一致", "Same as RUNOTION_SYNCD_TOKEN"),
+            ),
             &s.sync_token_edit,
+            s.sync_token_revealed,
             t,
+            s.locale,
             |st| &mut st.sync_token_edit,
+            |st: &mut AppState| st.sync_token_revealed = !st.sync_token_revealed,
         ))
         .child(toggle_row(
             "sync-auto-toggle",
@@ -366,26 +403,7 @@ pub fn import_sync_overlay(s: &AppState, t: &NotionTheme) -> El {
                         .border(1.0, t.border)
                         .hover(t.hover)
                         .cursor(Cursor::Pointer)
-                        .on_press(|st: &mut AppState| match st.export_local_backup() {
-                            Ok(path) => {
-                                let msg = match st.locale {
-                                    Locale::ZhCn => {
-                                        format!("已导出本地备份：{}", path.display())
-                                    }
-                                    Locale::EnUs => {
-                                        format!("Local backup exported: {}", path.display())
-                                    }
-                                };
-                                st.status_toast = Some(msg.clone());
-                                st.sync_status = Some(msg);
-                            }
-                            Err(e) => {
-                                st.sync_status = Some(match st.locale {
-                                    Locale::ZhCn => format!("导出备份失败：{e}"),
-                                    Locale::EnUs => format!("Backup export failed: {e}"),
-                                });
-                            }
-                        })
+                        .on_press(|st: &mut AppState| st.export_local_backup_with_feedback())
                         .child(
                             text(s.locale.t("导出本地备份", "Export Local Backup"))
                                 .font(ui_ty::MICRO)
@@ -561,10 +579,14 @@ pub fn import_sync_overlay(s: &AppState, t: &NotionTheme) -> El {
         );
     }
 
+    let avail_h = (m.height - m.safe_top - m.bottom_clearance() - 32.0).max(0.0);
+    let modal_max_h = avail_h.min(680.0);
+    let body_max_h = (modal_max_h - 46.0).max(60.0);
     let modal = col()
         .key("import-sync-modal")
         .w_full()
         .max_w(540.0)
+        .max_h(modal_max_h)
         .radius(radius::XL)
         .fill(t.surface)
         .border(1.0, t.border_strong)
@@ -597,20 +619,34 @@ pub fn import_sync_overlay(s: &AppState, t: &NotionTheme) -> El {
         )
         .child(
             col()
+                .key("import-sync-body-scroll")
                 .w_full()
-                .px(16.0)
-                .py(14.0)
-                .gap(16.0)
-                .child(sync_sec)
-                .child(el().w_full().h(1.0).fill(t.divider))
-                .child(import_sec),
+                .max_h(body_max_h)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .py(14.0)
+                        .gap(16.0)
+                        .child(sync_sec)
+                        .child(el().w_full().h(1.0).fill(t.divider))
+                        .child(import_sec),
+                ),
         );
 
     col()
         .key("import-sync-backdrop")
         .w_full()
         .h_full()
-        .pt(56.0)
+        .pt(if m.is_mobile() {
+            m.safe_top + 16.0
+        } else {
+            56.0
+        })
+        .pb(m.bottom_clearance())
         .px(16.0)
         .center_y()
         .fill(t.backdrop)

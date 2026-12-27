@@ -189,25 +189,26 @@ pub(super) fn render_image_block(
         .child(toolbar)
         .child(media_frame);
 
-    if let Some(cap_edit) = s.block_edits.get(&block.id) {
-        let ph = s.locale.t("添加图片说明…", "Add a caption…");
-        let cap_fallback = caption.clone();
-        card = card.child(
-            el().w_full().pt(2.0).child(
-                text_input(cap_edit, ui_ty::CAPTION)
-                    .key(format!("img-cap-{}", block.id))
-                    .label(ph)
-                    .placeholder(ph, t.ink_placeholder)
-                    .color(t.ink_muted)
-                    .w_full()
-                    .on_edit(move |st: &mut AppState| {
-                        st.block_edits
-                            .entry(bid_cap.clone())
-                            .or_insert_with(|| rune::TextEdit::new(&cap_fallback))
-                    }),
-            ),
-        );
-    }
+    // 图注始终以块中持久化的 caption 兜底渲染，不依赖 block_edits 是否已预热
+    let ph = s.locale.t("添加图片说明…", "Add a caption…");
+    let cap_fallback = caption.clone();
+    let fallback_edit = rune::TextEdit::new(caption);
+    let cap_edit = s.block_edits.get(&block.id).unwrap_or(&fallback_edit);
+    card = card.child(
+        el().w_full().pt(2.0).child(
+            text_input(cap_edit, ui_ty::CAPTION)
+                .key(format!("img-cap-{}", block.id))
+                .label(ph)
+                .placeholder(ph, t.ink_placeholder)
+                .color(t.ink_muted)
+                .w_full()
+                .on_edit(move |st: &mut AppState| {
+                    st.block_edits
+                        .entry(bid_cap.clone())
+                        .or_insert_with(|| rune::TextEdit::new(&cap_fallback))
+                }),
+        ),
+    );
 
     card
 }
@@ -245,9 +246,11 @@ fn render_empty_image_picker(s: &AppState, block_id: &Id, t: &NotionTheme) -> El
                     ))
                     .font(ui_ty::CAPTION)
                     .color(t.ink_secondary)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
                     .wrap(),
                 )
-                .child(el().grow(1.0))
                 .child(
                     el().key(format!("img-pick-{block_id}"))
                         .h(28.0)

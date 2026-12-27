@@ -16,13 +16,22 @@ pub(super) fn render_board_view(
     m: &LayoutMetrics,
 ) -> El {
     let group_prop = s.active_board_group_property();
-    let status_prop = group_prop.as_ref().or_else(|| {
-        qr.properties
-            .iter()
-            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
-    });
+    // 仅 Status / Select 选项型属性支持快捷循环推进；分组列被改写为其它类型时不得写入不匹配值
+    let status_prop = group_prop
+        .as_ref()
+        .filter(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+        .or_else(|| {
+            qr.properties
+                .iter()
+                .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+        });
 
-    let mut lanes = row().key("db-board-view").w_full().gap(12.0);
+    // 手机端泳道纵向堆叠（避免多列 min_w(220) 横向溢出无滚动）；桌面端保持横向分栏
+    let mut lanes = if m.is_mobile() {
+        col().key("db-board-view").w_full().gap(12.0)
+    } else {
+        row().key("db-board-view").w_full().gap(12.0)
+    };
     for (g_idx, grp) in qr.groups.iter().enumerate() {
         let mut cards = col().w_full().gap(8.0);
         for r in &grp.rows {
@@ -128,12 +137,22 @@ pub(super) fn render_board_view(
         let grp_hover = grp.key.clone();
         let grp_drop = grp.key.clone();
         let is_hover_lane = s.db_board_hover_lane.as_deref() == Some(grp.key.as_str());
+        let lane_label = if grp.key == "未分类" {
+            s.locale.t("未分类", "Uncategorized")
+        } else {
+            grp.key.as_str()
+        };
 
-        let lane = col()
+        let mut lane = col()
             .key(format!("bd-lane-{g_idx}"))
-            .grow(1.0)
             .shrink()
-            .min_w(if m.is_mobile() { 220.0 } else { 0.0 })
+            .min_w(0.0);
+        lane = if m.is_mobile() {
+            lane.w_full()
+        } else {
+            lane.grow(1.0)
+        };
+        let lane = lane
             .px(10.0)
             .py(10.0)
             .gap(10.0)
@@ -173,7 +192,7 @@ pub(super) fn render_board_view(
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(tag_pill(&grp.key, &grp.color, t))
+                    .child(tag_pill(lane_label, &grp.color, t))
                     .child(
                         text(format!("{}", grp.rows.len()))
                             .font(ui_ty::MICRO)

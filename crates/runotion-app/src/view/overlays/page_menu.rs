@@ -283,8 +283,25 @@ pub fn page_context_menu_overlay(
                     ),
             );
 
+        // 预先按 parent_id 建立索引并一次性求出需排除的自身+子孙集合，避免每页每帧线性回溯 O(n²·depth)
+        let mut children_by_parent: std::collections::HashMap<&Id, Vec<&Id>> =
+            std::collections::HashMap::new();
+        for p in &s.pages {
+            if let Some(parent) = &p.parent_id {
+                children_by_parent.entry(parent).or_default().push(&p.id);
+            }
+        }
+        let mut excluded: std::collections::HashSet<&Id> = std::collections::HashSet::new();
+        let mut pending = vec![&menu.page_id];
+        while let Some(id) = pending.pop() {
+            if excluded.insert(id)
+                && let Some(kids) = children_by_parent.get(id)
+            {
+                pending.extend(kids.iter().copied());
+            }
+        }
         for candidate in &s.pages {
-            if s.is_self_or_descendant(&menu.page_id, &candidate.id) {
+            if excluded.contains(&candidate.id) {
                 continue;
             }
             let pid_src = menu.page_id.clone();
@@ -551,6 +568,7 @@ pub fn page_peek_overlay(s: &AppState, peek: &PagePeekState, t: &NotionTheme) ->
                         .hover(t.hover)
                         .cursor(Cursor::Pointer)
                         .on_press(move |st: &mut AppState| {
+                            st.flush_edits_to_store();
                             st.close_page_peek();
                             st.select_page(&pid_full);
                         })
