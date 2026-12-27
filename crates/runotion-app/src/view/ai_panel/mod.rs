@@ -460,6 +460,12 @@ pub fn ai_panel_body(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, full_scre
                 }),
         );
 
+    // 移动端软键盘收起时，底部有 66px 高的悬浮胶囊导航岛，输入框需向上避让 76px（含 10px 呼吸间距）
+    let composer_pb = if is_mobile_ai && m.keyboard_inset <= 0.0 {
+        76.0
+    } else {
+        12.0
+    };
     let composer = col()
         .w_full()
         .shrink()
@@ -470,7 +476,8 @@ pub fn ai_panel_body(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, full_scre
             s.ai_panel_width.max(368.0)
         })
         .px(12.0)
-        .py(12.0)
+        .pt(12.0)
+        .pb(composer_pb)
         .gap(8.0)
         .child(composer_box);
 
