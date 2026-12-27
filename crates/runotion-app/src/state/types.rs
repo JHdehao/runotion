@@ -2,7 +2,7 @@
 
 use rune::TextEdit;
 use runotion_agent::{ModelRoute, ProviderKind};
-use runotion_core::{Block, Id};
+use runotion_core::{Block, DbProperty, Id, PropertyValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -29,6 +29,7 @@ pub struct CustomSidebarSection {
 
 /// 自定义侧边栏显示配置（持久化至 `app_prefs`）
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SidebarPrefs {
     pub show_quick_nav: bool,
     pub show_recent: bool,
@@ -103,6 +104,8 @@ pub struct PageMenuState {
 pub struct PagePeekState {
     pub page_id: Id,
     pub title_edit: TextEdit,
+    /// 打开预览时的原始标题快照，用于判断标题是否真的被编辑，避免未改动的旧值覆盖主编辑器
+    pub original_title: String,
     pub blocks: Vec<Block>,
     pub block_edits: HashMap<Id, TextEdit>,
 }
@@ -189,7 +192,8 @@ impl AiSettingsDraft {
             label: TextEdit::new(&route.label),
             base_url: TextEdit::new(&route.base_url),
             model: TextEdit::new(&route.model),
-            api_key: TextEdit::new(route.api_key.as_deref().unwrap_or("")),
+            // 不在界面输入框预填已持久化的真实密钥，留空表示沿用当前已存密钥
+            api_key: TextEdit::new(""),
             allow_writes,
             error_msg: None,
         }
@@ -222,6 +226,11 @@ pub struct RowPeekState {
     pub mode: PeekMode,
     pub title_edit: TextEdit,
     pub prop_edits: HashMap<Id, TextEdit>,
+    /// 打开 Peek / 上次落盘时各属性输入框的基线文本，用于判断用户是否实际改动（避免覆盖外部新值）
+    pub prop_baselines: HashMap<Id, String>,
+    /// 打开 Peek 时一次性缓存的列定义与当前行值（避免每帧重建时全库查询）
+    pub properties: Vec<DbProperty>,
+    pub row_values: HashMap<Id, PropertyValue>,
     pub blocks: Vec<Block>,
     pub block_edits: HashMap<Id, TextEdit>,
 }

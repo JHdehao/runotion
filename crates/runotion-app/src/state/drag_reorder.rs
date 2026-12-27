@@ -198,16 +198,34 @@ impl AppState {
         };
 
         let before = self.active_blocks.clone();
-        if let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == dragged_id) {
-            b.parent_block_id = new_parent;
-            b.position = new_pos;
-            let updated = b.clone();
-            if self.store.upsert_block(&updated).is_ok() {
-                self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
-                self.push_blocks_tx("拖拽排序块", &before, &self.active_blocks, TxSource::User);
-                return true;
-            }
+        let Some(idx) = self
+            .active_blocks
+            .iter()
+            .position(|b| &b.id == dragged_id)
+        else {
+            return false;
+        };
+        let mut updated = self.active_blocks[idx].clone();
+        updated.parent_block_id = new_parent;
+        updated.position = new_pos;
+        updated.updated_at = runotion_core::now_ms();
+        if let Ok(hlc) = self.store.next_hlc() {
+            updated.hlc = hlc;
         }
-        false
+        // 仅当存储写入成功后再更新内存视图；失败时保持原顺序并提示，避免 UI / DB 分叉
+        if self.store.upsert_block(&updated).is_err() {
+            self.active_blocks = before;
+            self.status_toast = Some(match self.locale {
+                Locale::ZhCn => "拖拽排序失败，已恢复原顺序".to_string(),
+                Locale::EnUs => "Reorder failed; order restored".to_string(),
+            });
+            return false;
+        }
+        self.active_blocks[idx] = updated;
+        if let Ok(blocks) = self.store.list_blocks(&page_id) {
+            self.active_blocks = blocks;
+        }
+        self.push_blocks_tx("拖拽排序块", &before, &self.active_blocks, TxSource::User);
+        true
     }
 }

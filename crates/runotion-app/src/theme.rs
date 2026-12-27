@@ -368,10 +368,10 @@ impl PageTypography {
                     .tracking(-0.2),
             ),
             body: apply_font(TextStyle::new(15.5 * scale, 400.0).lh(24.0 * scale)),
+            // rune::TextStyle 暂不暴露删除线属性；已完成待办通过勾选框与弱化色区分，
+            // 不再误用斜体（斜体与删除线语义不同，会误导用户）
             body_strike: apply_font(
-                TextStyle::new(15.5 * scale, 400.0)
-                    .lh(24.0 * scale)
-                    .italic(),
+                TextStyle::new(15.5 * scale, 400.0).lh(24.0 * scale),
             ),
             quote: apply_font(TextStyle::new(15.5 * scale, 420.0).lh(24.0 * scale)),
             code: TextStyle::new(13.5 * scale, 400.0).lh(21.0 * scale).mono(),

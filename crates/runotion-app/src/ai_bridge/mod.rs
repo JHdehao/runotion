@@ -8,7 +8,7 @@ use runotion_agent::agent::RunMode;
 use runotion_agent::llm::ScriptedLlm;
 use runotion_agent::{
     AgUiEvent, AgentEngine, CUSTOM_CHANGESET, CUSTOM_CITATIONS, CancelToken, ChangesetNotice,
-    ChatMessage, Citation, HybridRetriever, ModelRoute, RunInput, RunOutcome, RunScope,
+    ChatMessage, ChatRole, Citation, HybridRetriever, ModelRoute, RunInput, RunOutcome, RunScope,
     StreamDelta,
 };
 use runotion_core::{
@@ -616,6 +616,14 @@ impl AppState {
 
     fn start_ai_run(&mut self, target: RunTarget, input: RunInput) {
         self.stop_ai();
+        // 若上一次运行仍在进行，先完整收尾其 UI 状态（streaming/generating/Toast/持久化），
+        // 避免直接覆盖 active 导致旧运行的事件被 seq 过滤后界面永远停在生成中
+        if let Some(prev_seq) = self.ai.active.as_ref().map(|r| r.seq) {
+            self.finish_ai_run(
+                prev_seq,
+                Err("已被新的 AI 请求中断 / superseded by a new AI request".to_string()),
+            );
+        }
         self.ai.next_seq += 1;
         let seq = self.ai.next_seq;
         let cancel = CancelToken::new();
@@ -780,9 +788,25 @@ impl AppState {
         };
         match run.target {
             RunTarget::Chat { msg_idx } => {
+                let mut assistant_history_text: Option<String> = None;
                 if let Some(m) = self.ai_messages.get_mut(msg_idx) {
                     m.streaming = false;
-                    if m.text == THINKING_PLACEHOLDER {
+                    match &result {
+                        Ok(_) => {
+                            if m.text == THINKING_PLACEHOLDER {
+                                m.text = "（无回复）".to_string();
+                            }
+                        }
+                        Err(e) => {
+                            let err = e.trim();
+                            if m.text == THINKING_PLACEHOLDER || m.text.trim().is_empty() {
+                                m.text = format!("⚠ AI 运行失败：{err}");
+                            } else if !m.text.contains(err) {
+                                m.text.push_str(&format!("\n\n⚠ AI 运行失败：{err}"));
+                            }
+                        }
+                    }
+                    if m.text.trim().is_empty() {
                         m.text = "（无回复）".to_string();
                     }
                     // 执行完毕后如无工具失败则默认折叠轨迹，保持 Notion 极简密度
@@ -804,9 +828,38 @@ impl AppState {
                         tx_id: None,
                         created_at: now_ms(),
                     });
+                    assistant_history_text = Some(m.text.clone());
                 }
-                if let Ok(outcome) = result {
-                    self.ai.history.extend(outcome.new_messages);
+                match result {
+                    Ok(outcome) => self.ai.history.extend(outcome.new_messages),
+                    Err(_) => {
+                        // 取消/失败路径 outcome.new_messages 会被丢弃：
+                        // 手动补回本轮用户消息与助手（部分/错误）文本，保持活跃历史与 SQLite 会话一致
+                        let user_display = self
+                            .ai_messages
+                            .get(..msg_idx)
+                            .and_then(|msgs| msgs.iter().rev().find(|m| m.role == "user"))
+                            .map(|m| m.text.clone());
+                        if let Some(user_text) = user_display
+                            && self
+                                .ai
+                                .history
+                                .last()
+                                .is_none_or(|h| {
+                                    h.role != ChatRole::User || h.content != user_text
+                                })
+                        {
+                            self.ai.history.push(ChatMessage::user(user_text));
+                        }
+                        if let Some(text) = assistant_history_text
+                            && !text.trim().is_empty()
+                            && text != THINKING_PLACEHOLDER
+                        {
+                            self.ai
+                                .history
+                                .push(ChatMessage::assistant(text, Vec::new()));
+                        }
+                    }
                 }
                 self.reload_ai_threads();
             }
@@ -841,9 +894,11 @@ impl AppState {
                         peek.prop_edits
                             .insert(property_id.clone(), rune::TextEdit::new(&first_line));
                     }
+                    self.refresh_row_peek_values();
                     if self.active_page_id.as_ref() == Some(&database_id) {
                         self.reload_active_database();
                     }
+                    self.rebuild_inline_db_cache();
                     self.status_toast = Some("✦ AI 自动填充已完成".to_string());
                 } else if let Err(e) = result {
                     self.status_toast = Some(format!("AI 自动填充失败：{e}"));
@@ -859,7 +914,7 @@ mod ag_ui_core_event {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use runotion_core::Store;
@@ -940,6 +995,100 @@ mod tests {
         st.undo();
         assert_eq!(st.active_blocks.len(), n0);
         assert_eq!(st.store.list_blocks(&pid).unwrap().len(), n0);
+    }
+
+    #[test]
+    fn finish_ai_run_error_updates_placeholder_persists_and_records_history() {
+        let mut st = AppState::new_in_memory();
+        st.send_ai_chat(Some("初始化会话"));
+        let thread_id = st.ai.thread_id.clone();
+        st.ai_messages.push(AiChatMessage {
+            role: "user",
+            text: "第二轮问题".to_string(),
+            tool_steps: Vec::new(),
+            tools_expanded: false,
+            citation_page_ids: Vec::new(),
+            streaming: false,
+        });
+        st.ai_messages.push(AiChatMessage {
+            role: "assistant",
+            text: THINKING_PLACEHOLDER.to_string(),
+            tool_steps: Vec::new(),
+            tools_expanded: false,
+            citation_page_ids: Vec::new(),
+            streaming: true,
+        });
+        let msg_idx = st.ai_messages.len() - 1;
+        st.ai.active = Some(ActiveRun {
+            seq: 77,
+            cancel: CancelToken::new(),
+            target: RunTarget::Chat { msg_idx },
+            got_text: false,
+            autofill_buf: String::new(),
+            tools: Vec::new(),
+        });
+        st.finish_ai_run(77, Err("网络中断".to_string()));
+
+        let reply = &st.ai_messages[msg_idx];
+        assert!(!reply.streaming);
+        assert!(reply.text.contains("⚠ AI 运行失败：网络中断"));
+        let saved = st.store.list_ai_messages(&thread_id).unwrap();
+        assert_eq!(
+            saved.last().map(|m| m.role.as_str()),
+            Some("assistant")
+        );
+        assert!(saved.last().unwrap().content.contains("网络中断"));
+        let last2: Vec<_> = st.ai.history.iter().rev().take(2).collect();
+        assert_eq!(last2[1].role, ChatRole::User);
+        assert_eq!(last2[1].content, "第二轮问题");
+        assert_eq!(last2[0].role, ChatRole::Assistant);
+        assert!(last2[0].content.contains("网络中断"));
+    }
+
+    #[test]
+    fn starting_new_run_finishes_superseded_chat_run() {
+        let mut st = AppState::new_in_memory();
+        st.send_ai_chat(Some("第一次请求"));
+        st.ai_messages.push(AiChatMessage {
+            role: "user",
+            text: "被中断的问题".to_string(),
+            tool_steps: Vec::new(),
+            tools_expanded: false,
+            citation_page_ids: Vec::new(),
+            streaming: false,
+        });
+        st.ai_messages.push(AiChatMessage {
+            role: "assistant",
+            text: "部分输出".to_string(),
+            tool_steps: Vec::new(),
+            tools_expanded: false,
+            citation_page_ids: Vec::new(),
+            streaming: true,
+        });
+        let msg_idx = st.ai_messages.len() - 1;
+        st.ai.active = Some(ActiveRun {
+            seq: 88,
+            cancel: CancelToken::new(),
+            target: RunTarget::Chat { msg_idx },
+            got_text: true,
+            autofill_buf: String::new(),
+            tools: Vec::new(),
+        });
+        let bid = st.active_blocks[0].id.clone();
+        st.open_inline_ai(&bid, "改写");
+        st.trigger_inline_ai_preview(Some("润色"));
+
+        let old = &st.ai_messages[msg_idx];
+        assert!(!old.streaming);
+        assert!(old.text.contains("部分输出"));
+        assert!(old.text.contains("已被新的 AI 请求中断"));
+        assert!(
+            st.ai
+                .history
+                .iter()
+                .any(|m| m.role == ChatRole::Assistant && m.content.contains("部分输出"))
+        );
+        assert!(!st.ai.is_running() || st.ai.active.as_ref().unwrap().seq != 88);
     }
 
     #[test]

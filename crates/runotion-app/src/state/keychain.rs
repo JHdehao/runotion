@@ -9,14 +9,184 @@
 
 use crate::ai_bridge::PREF_AI_ROUTE;
 use crate::i18n::Locale;
-use runotion_agent::ModelRoute;
+use runotion_agent::{ModelRoute, ProviderKind};
 use runotion_core::{SqliteStore, Store};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub const KEYCHAIN_SERVICE: &str = "com.jhdehao.runotion";
 pub const KEYCHAIN_ACCOUNT_AI_API_KEY: &str = "ai_route_api_key";
 pub const PREF_AI_KEY_IN_KEYCHAIN: &str = "ai.route.api_key_in_keychain";
+/// 当前钥匙串密钥所属的模型端点（Provider + base_url），避免把 A 厂商密钥发往 B 厂商
+pub const PREF_AI_KEY_ENDPOINT: &str = "ai.route.api_key_endpoint";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyEndpoint {
+    pub provider: ProviderKind,
+    pub base_url: String,
+}
+
+fn normalize_base_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// 构造指定 Provider + base_url 的规范化端点标识
+pub fn endpoint_for(provider: ProviderKind, base_url: &str) -> KeyEndpoint {
+    KeyEndpoint {
+        provider,
+        base_url: normalize_base_url(base_url),
+    }
+}
+
+/// 提取路由的规范化端点标识
+pub fn route_key_endpoint(route: &ModelRoute) -> KeyEndpoint {
+    endpoint_for(route.provider, &route.base_url)
+}
+
+/// 是否为本地/局域网 OpenAI 兼容端点（环回、私有 LAN IP 或 localhost 主机名，无需云端 API Key）
+pub fn is_local_endpoint(base_url: &str) -> bool {
+    let normalized = normalize_base_url(base_url);
+    let after_scheme = normalized.split("://").nth(1).unwrap_or(&normalized);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || matches!(ip, std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
+        }
+        Err(_) => false,
+    }
+}
+
+fn stored_key_endpoint(store: &SqliteStore) -> Option<KeyEndpoint> {
+    let raw = store.get_pref(PREF_AI_KEY_ENDPOINT).ok().flatten()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn set_stored_key_endpoint(store: &SqliteStore, endpoint: &KeyEndpoint) -> Result<(), String> {
+    let json = serde_json::to_string(endpoint)
+        .map_err(|e| format!("序列化密钥端点失败：{e}"))?;
+    store
+        .set_pref(PREF_AI_KEY_ENDPOINT, &json)
+        .map_err(|e| format!("写入密钥端点失败：{e}"))
+}
+
+fn clear_stored_key_endpoint(store: &SqliteStore) -> Result<(), String> {
+    store
+        .set_pref(PREF_AI_KEY_ENDPOINT, "\"\"")
+        .map_err(|e| format!("清除密钥端点失败：{e}"))
+}
+
+/// 记录第一条持久化错误，避免后续失败覆盖根因
+fn record_persist_error(error: &mut Option<String>, err: String) {
+    if error.is_none() {
+        *error = Some(err);
+    }
+}
+
+/// 仅当钥匙串中密钥归属的端点与期望端点一致时才读取，防止跨厂商误用旧密钥
+pub fn load_secret_for_endpoint(store: &SqliteStore, endpoint: &KeyEndpoint) -> Option<String> {
+    if stored_key_endpoint(store).as_ref() != Some(endpoint) {
+        return None;
+    }
+    load_secret(KEYCHAIN_ACCOUNT_AI_API_KEY).ok().flatten()
+}
+
+/// macOS `security add-generic-password` 参数：不携带 `-w <secret>`，由 security 交互式提示读取
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_security_add_args(account: &str) -> Vec<String> {
+    vec![
+        "add-generic-password".to_string(),
+        "-U".to_string(),
+        "-s".to_string(),
+        KEYCHAIN_SERVICE.to_string(),
+        "-a".to_string(),
+        account.to_string(),
+    ]
+}
+
+/// 经 pty 写入交互式密码提示（输入 + 确认两行）
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_security_prompt_payload(secret: &str) -> String {
+    format!("{secret}\n{secret}\n")
+}
+
+/// 向子进程 stdin 写入载荷并等待退出；任何失败路径都会 kill + wait 回收子进程，避免僵尸进程泄漏
+fn finish_child_with_input(
+    child: &mut std::process::Child,
+    payload: &[u8],
+    label: &str,
+) -> Result<(std::process::ExitStatus, String), String> {
+    use std::io::{Read, Write};
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(payload)
+    {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{label} stdin write failed: {e}"));
+    }
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{label} wait failed: {e}"));
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    Ok((status, stderr))
+}
+
+fn stderr_suffix(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(": {trimmed}")
+    }
+}
+
+/// PowerShell 宿主优先级：优先 pwsh（PowerShell 7），失败时回退系统自带 powershell
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn powershell_candidates(has_pwsh: bool, has_powershell: bool) -> Vec<&'static str> {
+    let mut hosts = Vec::new();
+    if has_pwsh {
+        hosts.push("pwsh");
+    }
+    if has_powershell {
+        hosts.push("powershell");
+    }
+    hosts
+}
+
+/// 判断删除命令失败是否只是条目不存在（视为已删除成功）
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    allow(dead_code)
+)]
+fn is_delete_not_found(stderr: &str, code: Option<i32>) -> bool {
+    if code == Some(44) {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("could not be found")
+        || lower.contains("not found")
+        || lower.contains("no such")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeychainBackendKind {
@@ -45,10 +215,12 @@ impl KeychainBackendKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeychainPersistOutcome {
     pub stored_in_keychain: bool,
     pub backend: KeychainBackendKind,
+    /// 持久化过程中的首个错误（若设置未完整落盘，调用方应提示用户而不是假装成功）
+    pub error: Option<String>,
 }
 
 thread_local! {
@@ -144,25 +316,28 @@ pub fn store_secret(account: &str, secret: &str) -> Result<KeychainBackendKind, 
         KeychainBackendKind::MacOsKeychain => {
             #[cfg(target_os = "macos")]
             {
-                let status = std::process::Command::new("/usr/bin/security")
-                    .args([
-                        "add-generic-password",
-                        "-U",
-                        "-s",
-                        KEYCHAIN_SERVICE,
-                        "-a",
-                        account,
-                        "-w",
-                        secret,
-                    ])
+                // 通过 /usr/bin/script 分配 pty 走 security 交互式密码提示，密钥仅经 stdin/pty 传入，
+                // 不出现在 argv（ps / 审计日志 / EDR 均不可见）
+                let mut child = std::process::Command::new("/usr/bin/script")
+                    .args(["-q", "/dev/null", "/usr/bin/security"])
+                    .args(macos_security_add_args(account))
+                    .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .map_err(|e| format!("security add failed: {e}"))?;
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("security add spawn failed: {e}"))?;
+                let (status, stderr) = finish_child_with_input(
+                    &mut child,
+                    macos_security_prompt_payload(secret).as_bytes(),
+                    "security add",
+                )?;
                 if status.success() {
                     Ok(backend)
                 } else {
-                    Err(format!("security exited with {status}"))
+                    Err(format!(
+                        "security exited with {status}{}",
+                        stderr_suffix(&stderr)
+                    ))
                 }
             }
             #[cfg(not(target_os = "macos"))]
@@ -171,7 +346,6 @@ pub fn store_secret(account: &str, secret: &str) -> Result<KeychainBackendKind, 
         KeychainBackendKind::LinuxSecretService => {
             #[cfg(target_os = "linux")]
             {
-                use std::io::Write;
                 let mut child = std::process::Command::new("secret-tool")
                     .args([
                         "store",
@@ -184,21 +358,18 @@ pub fn store_secret(account: &str, secret: &str) -> Result<KeychainBackendKind, 
                     ])
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
                     .spawn()
                     .map_err(|e| format!("secret-tool spawn failed: {e}"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin
-                        .write_all(secret.as_bytes())
-                        .map_err(|e| format!("secret-tool stdin write failed: {e}"))?;
-                }
-                let status = child
-                    .wait()
-                    .map_err(|e| format!("secret-tool wait failed: {e}"))?;
+                let (status, stderr) =
+                    finish_child_with_input(&mut child, secret.as_bytes(), "secret-tool")?;
                 if status.success() {
                     Ok(backend)
                 } else {
-                    Err(format!("secret-tool exited with {status}"))
+                    Err(format!(
+                        "secret-tool exited with {status}{}",
+                        stderr_suffix(&stderr)
+                    ))
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -207,38 +378,46 @@ pub fn store_secret(account: &str, secret: &str) -> Result<KeychainBackendKind, 
         KeychainBackendKind::WindowsDpapi => {
             #[cfg(target_os = "windows")]
             {
-                use std::io::Write;
                 let path = dpapi_secret_path(account)?;
-                let ps = if command_exists("pwsh") {
-                    "pwsh"
-                } else {
-                    "powershell"
-                };
+                let hosts =
+                    powershell_candidates(command_exists("pwsh"), command_exists("powershell"));
+                if hosts.is_empty() {
+                    return Err("dpapi unavailable: neither pwsh nor powershell found".to_string());
+                }
                 let script = "$s=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Security; \
                     $b=[Text.Encoding]::UTF8.GetBytes($s); \
                     $e=[Security.Cryptography.ProtectedData]::Protect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); \
                     [IO.File]::WriteAllBytes($env:RUNOTION_DPAPI_PATH,$e)";
-                let mut child = std::process::Command::new(ps)
-                    .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                    .env("RUNOTION_DPAPI_PATH", &path)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("dpapi spawn failed: {e}"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin
-                        .write_all(secret.as_bytes())
-                        .map_err(|e| format!("dpapi stdin failed: {e}"))?;
+                let mut last_err = String::new();
+                for host in hosts {
+                    let mut child = match std::process::Command::new(host)
+                        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                        .env("RUNOTION_DPAPI_PATH", &path)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                    {
+                        Ok(child) => child,
+                        Err(e) => {
+                            last_err = format!("dpapi spawn ({host}) failed: {e}");
+                            continue;
+                        }
+                    };
+                    match finish_child_with_input(&mut child, secret.as_bytes(), "dpapi") {
+                        Ok((status, stderr)) if status.success() => return Ok(backend),
+                        Ok((status, stderr)) => {
+                            last_err = format!(
+                                "dpapi ({host}) exited with {status}{}",
+                                stderr_suffix(&stderr)
+                            );
+                        }
+                        Err(e) => {
+                            last_err = format!("dpapi ({host}): {e}");
+                        }
+                    }
                 }
-                let status = child
-                    .wait()
-                    .map_err(|e| format!("dpapi wait failed: {e}"))?;
-                if status.success() {
-                    Ok(backend)
-                } else {
-                    Err(format!("dpapi exited with {status}"))
-                }
+                Err(last_err)
             }
             #[cfg(not(target_os = "windows"))]
             Err("windows dpapi unsupported on this target".to_string())
@@ -304,25 +483,40 @@ pub fn load_secret(account: &str) -> Result<Option<String>, String> {
                 if !path.is_file() {
                     return Ok(None);
                 }
-                let ps = if command_exists("pwsh") {
-                    "pwsh"
-                } else {
-                    "powershell"
-                };
+                let hosts =
+                    powershell_candidates(command_exists("pwsh"), command_exists("powershell"));
+                if hosts.is_empty() {
+                    return Err("dpapi unavailable: neither pwsh nor powershell found".to_string());
+                }
                 let script = "Add-Type -AssemblyName System.Security; \
                     $e=[IO.File]::ReadAllBytes($env:RUNOTION_DPAPI_PATH); \
                     $b=[Security.Cryptography.ProtectedData]::Unprotect($e,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); \
                     [Console]::Out.Write([Text.Encoding]::UTF8.GetString($b))";
-                let out = std::process::Command::new(ps)
-                    .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                    .env("RUNOTION_DPAPI_PATH", &path)
-                    .output()
-                    .map_err(|e| format!("dpapi read failed: {e}"))?;
-                if !out.status.success() {
-                    return Ok(None);
+                let mut last_err = String::new();
+                for host in hosts {
+                    let out = match std::process::Command::new(host)
+                        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                        .env("RUNOTION_DPAPI_PATH", &path)
+                        .output()
+                    {
+                        Ok(out) => out,
+                        Err(e) => {
+                            last_err = format!("dpapi read ({host}) spawn failed: {e}");
+                            continue;
+                        }
+                    };
+                    if out.status.success() {
+                        let s = String::from_utf8_lossy(&out.stdout).to_string();
+                        return Ok((!s.is_empty()).then_some(s));
+                    }
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    last_err = format!(
+                        "dpapi read ({host}) exited with {}{}",
+                        out.status,
+                        stderr_suffix(&stderr)
+                    );
                 }
-                let s = String::from_utf8_lossy(&out.stdout).to_string();
-                Ok((!s.is_empty()).then_some(s))
+                Err(last_err)
             }
             #[cfg(not(target_os = "windows"))]
             Ok(None)
@@ -344,7 +538,7 @@ pub fn delete_secret(account: &str) -> Result<(), String> {
         KeychainBackendKind::MacOsKeychain => {
             #[cfg(target_os = "macos")]
             {
-                let _ = std::process::Command::new("/usr/bin/security")
+                let out = std::process::Command::new("/usr/bin/security")
                     .args([
                         "delete-generic-password",
                         "-s",
@@ -352,31 +546,69 @@ pub fn delete_secret(account: &str) -> Result<(), String> {
                         "-a",
                         account,
                     ])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                    .output()
+                    .map_err(|e| format!("security delete spawn failed: {e}"))?;
+                if out.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if is_delete_not_found(&stderr, out.status.code()) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "security delete failed: {}{}",
+                            out.status,
+                            stderr_suffix(&stderr)
+                        ))
+                    }
+                }
             }
-            Ok(())
+            #[cfg(not(target_os = "macos"))]
+            {
+                Ok(())
+            }
         }
         KeychainBackendKind::LinuxSecretService => {
             #[cfg(target_os = "linux")]
             {
-                let _ = std::process::Command::new("secret-tool")
+                let out = std::process::Command::new("secret-tool")
                     .args(["clear", "service", KEYCHAIN_SERVICE, "account", account])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                    .output()
+                    .map_err(|e| format!("secret-tool clear spawn failed: {e}"))?;
+                if out.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if is_delete_not_found(&stderr, out.status.code()) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "secret-tool clear failed: {}{}",
+                            out.status,
+                            stderr_suffix(&stderr)
+                        ))
+                    }
+                }
             }
-            Ok(())
+            #[cfg(not(target_os = "linux"))]
+            {
+                Ok(())
+            }
         }
         KeychainBackendKind::WindowsDpapi => {
             #[cfg(target_os = "windows")]
             {
-                if let Ok(path) = dpapi_secret_path(account) {
-                    let _ = std::fs::remove_file(path);
+                let path = dpapi_secret_path(account)?;
+                match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(format!("dpapi secret delete failed: {e}")),
                 }
             }
-            Ok(())
+            #[cfg(not(target_os = "windows"))]
+            {
+                Ok(())
+            }
         }
     }
 }
@@ -404,43 +636,72 @@ pub fn persist_route_with_keychain(
     route: &ModelRoute,
 ) -> KeychainPersistOutcome {
     let mut sanitized = route.clone();
-    match route.api_key.as_deref().filter(|k| !k.is_empty()) {
+    let endpoint = route_key_endpoint(route);
+    let mut error: Option<String> = None;
+    let set_pref = |key: &str, value: &str, error: &mut Option<String>| {
+        if let Err(e) = store.set_pref(key, value) {
+            record_persist_error(error, format!("写入偏好 {key} 失败：{e}"));
+        }
+    };
+    let mut outcome = match route.api_key.as_deref().filter(|k| !k.is_empty()) {
         Some(secret) => match store_secret(KEYCHAIN_ACCOUNT_AI_API_KEY, secret) {
             Ok(backend) => {
                 sanitized.api_key = None;
-                if let Ok(json) = serde_json::to_string(&sanitized) {
-                    let _ = store.set_pref(PREF_AI_ROUTE, &json);
+                match serde_json::to_string(&sanitized) {
+                    Ok(json) => set_pref(PREF_AI_ROUTE, &json, &mut error),
+                    Err(e) => record_persist_error(&mut error, format!("序列化模型路由失败：{e}")),
                 }
-                let _ = store.set_pref(PREF_AI_KEY_IN_KEYCHAIN, "true");
+                set_pref(PREF_AI_KEY_IN_KEYCHAIN, "true", &mut error);
+                if let Err(e) = set_stored_key_endpoint(store, &endpoint) {
+                    record_persist_error(&mut error, e);
+                }
                 KeychainPersistOutcome {
                     stored_in_keychain: true,
                     backend,
+                    error: None,
                 }
             }
-            Err(_) => {
+            Err(_kc_err) => {
                 // 系统钥匙串不可用（例如无桌面环境的无头会话），优雅回落本地 SQLite
-                if let Ok(json) = serde_json::to_string(route) {
-                    let _ = store.set_pref(PREF_AI_ROUTE, &json);
+                match serde_json::to_string(route) {
+                    Ok(json) => set_pref(PREF_AI_ROUTE, &json, &mut error),
+                    Err(e) => record_persist_error(&mut error, format!("序列化模型路由失败：{e}")),
                 }
-                let _ = store.set_pref(PREF_AI_KEY_IN_KEYCHAIN, "false");
+                set_pref(PREF_AI_KEY_IN_KEYCHAIN, "false", &mut error);
                 KeychainPersistOutcome {
                     stored_in_keychain: false,
                     backend: KeychainBackendKind::Unavailable,
+                    error: None,
                 }
             }
         },
         None => {
-            let _ = delete_secret(KEYCHAIN_ACCOUNT_AI_API_KEY);
-            if let Ok(json) = serde_json::to_string(&sanitized) {
-                let _ = store.set_pref(PREF_AI_ROUTE, &json);
+            // 若钥匙串中密钥属于其它端点（如切到 local-llm 或切换厂商），保留旧密钥而不误删；
+            // 仅当用户在当前所属端点显式清空密钥时才删除
+            let stored = stored_key_endpoint(store);
+            let belongs_to_other = stored.as_ref().is_some_and(|s| s != &endpoint);
+            if !belongs_to_other {
+                if let Err(e) = delete_secret(KEYCHAIN_ACCOUNT_AI_API_KEY) {
+                    record_persist_error(&mut error, e);
+                }
+                if let Err(e) = clear_stored_key_endpoint(store) {
+                    record_persist_error(&mut error, e);
+                }
             }
-            let _ = store.set_pref(PREF_AI_KEY_IN_KEYCHAIN, "false");
+            match serde_json::to_string(&sanitized) {
+                Ok(json) => set_pref(PREF_AI_ROUTE, &json, &mut error),
+                Err(e) => record_persist_error(&mut error, format!("序列化模型路由失败：{e}")),
+            }
+            set_pref(PREF_AI_KEY_IN_KEYCHAIN, "false", &mut error);
             KeychainPersistOutcome {
                 stored_in_keychain: false,
                 backend: active_backend_kind(),
+                error: None,
             }
         }
-    }
+    };
+    outcome.error = error;
+    outcome
 }
 
 /// 从 SQLite 与系统钥匙串恢复 AI 模型路由；若发现旧版明文 API Key，自动迁移到系统钥匙串并擦除 SQLite 明文。
@@ -464,24 +725,35 @@ pub fn load_route_with_keychain(store: &SqliteStore) -> Option<(ModelRoute, bool
                 let _ = store.set_pref(PREF_AI_ROUTE, &json);
             }
             let _ = store.set_pref(PREF_AI_KEY_IN_KEYCHAIN, "true");
+            let _ = set_stored_key_endpoint(store, &route_key_endpoint(&route));
             return Some((route, true));
         }
         return Some((route, false));
     }
 
-    if key_in_kc {
-        if let Ok(Some(secret)) = load_secret(KEYCHAIN_ACCOUNT_AI_API_KEY) {
-            route.api_key = Some(secret);
-            return Some((route, true));
+    let endpoint = route_key_endpoint(&route);
+    let stored = stored_key_endpoint(store);
+    let secret = match &stored {
+        Some(ep) if ep == &endpoint => load_secret(KEYCHAIN_ACCOUNT_AI_API_KEY).ok().flatten(),
+        None if key_in_kc && !is_local_endpoint(&route.base_url) => {
+            // 兼容旧版本没有端点元数据的钥匙串条目：仅对非本地端点回填并补记端点
+            let secret = load_secret(KEYCHAIN_ACCOUNT_AI_API_KEY).ok().flatten();
+            if secret.is_some() {
+                let _ = set_stored_key_endpoint(store, &endpoint);
+            }
+            secret
         }
-        return Some((route, false));
+        _ => None,
+    };
+    if let Some(secret) = secret {
+        route.api_key = Some(secret);
+        return Some((route, true));
     }
-
     Some((route, false))
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use runotion_agent::ProviderKind;
@@ -515,11 +787,43 @@ mod tests {
         assert!(in_kc);
         assert_eq!(restored.api_key.as_deref(), Some("sk-ant-secret-999"));
 
-        // 清空 Key 时同步清除钥匙串条目
+        // 切到 local-llm：不误删属于云端端点的密钥
         let local = ModelRoute::local_default();
-        let cleared = persist_route_with_keychain(&store, &local);
+        let switched_local = persist_route_with_keychain(&store, &local);
+        assert!(!switched_local.stored_in_keychain);
+        assert_eq!(
+            load_secret(KEYCHAIN_ACCOUNT_AI_API_KEY).unwrap().as_deref(),
+            Some("sk-ant-secret-999")
+        );
+        // 重新加载 local 路由时不会把云端密钥附到本地路由
+        let (reloaded_local, local_in_kc) = load_route_with_keychain(&store).unwrap();
+        assert!(reloaded_local.api_key.is_none());
+        assert!(!local_in_kc);
+
+        // 仅在所属端点显式清空 Key 时才同步清除钥匙串条目
+        let mut cleared_route = route.clone();
+        cleared_route.api_key = None;
+        let cleared = persist_route_with_keychain(&store, &cleared_route);
         assert!(!cleared.stored_in_keychain);
         assert_eq!(load_secret(KEYCHAIN_ACCOUNT_AI_API_KEY).unwrap(), None);
+    }
+
+    #[test]
+    fn macos_security_args_never_contain_secret() {
+        let secret = "sk-ant-very-secret-value";
+        let args = macos_security_add_args(KEYCHAIN_ACCOUNT_AI_API_KEY);
+        assert!(args.iter().all(|a| a != "-w" && !a.contains(secret)));
+        assert!(args.iter().any(|a| a == KEYCHAIN_SERVICE));
+        assert!(args.iter().any(|a| a == KEYCHAIN_ACCOUNT_AI_API_KEY));
+        let payload = macos_security_prompt_payload(secret);
+        assert_eq!(payload, format!("{secret}\n{secret}\n"));
+        assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(is_local_endpoint("http://localhost:11434/v1/"));
+        assert!(is_local_endpoint("  http://192.168.1.10:11434/v1  "));
+        assert!(is_local_endpoint("http://[::1]:11434/v1"));
+        assert!(!is_local_endpoint("http://localhost-proxy.example.com/v1"));
+        assert!(!is_local_endpoint("https://localhost.example.com/v1?x=127.0.0.1"));
+        assert!(!is_local_endpoint("https://api.openai.com/v1"));
     }
 
     #[test]
@@ -544,5 +848,18 @@ mod tests {
         // 迁移后 SQLite 明文已被擦除
         let migrated_json = store.get_pref(PREF_AI_ROUTE).unwrap().unwrap();
         assert!(!migrated_json.contains("sk-legacy-plain-42"));
+    }
+
+    #[test]
+    fn keychain_helpers_detect_missing_entries_and_powershell_order() {
+        assert_eq!(
+            powershell_candidates(true, true),
+            vec!["pwsh", "powershell"]
+        );
+        assert_eq!(powershell_candidates(true, false), vec!["pwsh"]);
+        assert!(powershell_candidates(false, false).is_empty());
+        assert!(is_delete_not_found("", Some(44)));
+        assert!(is_delete_not_found("The specified item could not be found", None));
+        assert!(!is_delete_not_found("permission denied", Some(1)));
     }
 }

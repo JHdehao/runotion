@@ -97,12 +97,19 @@ impl AppState {
             .clone()
             .filter(|fid| self.active_blocks.iter().any(|b| &b.id == fid))
             .or_else(|| self.active_blocks.last().map(|b| b.id.clone()));
+        // 沿用锚点块所在容器，避免嵌套块中的 AI 回复逃逸到页面根级末尾
+        let reply_parent = anchor.as_ref().and_then(|aid| {
+            self.active_blocks
+                .iter()
+                .find(|b| &b.id == aid)
+                .and_then(|b| b.parent_block_id.clone())
+        });
 
         let mut inserted = 0usize;
         for (kind, text) in parsed {
             if let Ok(blk) = self.store.create_block(
                 &page_id,
-                None,
+                reply_parent.clone(),
                 anchor.as_ref(),
                 kind,
                 RichText::from_plain(&text),
@@ -199,6 +206,10 @@ impl AppState {
         let Some(idx) = self.active_blocks.iter().position(|b| &b.id == block_id) else {
             return false;
         };
+        // 非文本可编辑块（分隔线/图片/附件/子页面/内联数据库等）不参与块首降级或合并
+        if !self.active_blocks[idx].kind.is_text_editable() {
+            return false;
+        }
         let before = self.active_blocks.clone();
 
         if let Some(downgraded) = downgrade_kind_on_backspace(&self.active_blocks[idx].kind) {
@@ -229,10 +240,29 @@ impl AppState {
             let prev_text = self.active_blocks[prev_idx].content.plain_text();
             let join_caret = prev_text.len();
             let merged = format!("{prev_text}{cur_text}");
+            // 先将其所有直接子块改挂到前一个块，避免 delete_block 外键级联静默删除整个子树
+            let child_ids: Vec<Id> = self
+                .active_blocks
+                .iter()
+                .filter(|b| b.parent_block_id.as_ref() == Some(block_id))
+                .map(|b| b.id.clone())
+                .collect();
+            for child_id in child_ids {
+                if let Some(child) = self.active_blocks.iter_mut().find(|b| b.id == child_id) {
+                    child.parent_block_id = Some(prev_id.clone());
+                    child.updated_at = now_ms();
+                    if let Ok(hlc) = self.store.next_hlc() {
+                        child.hlc = hlc;
+                    }
+                    let _ = self.store.upsert_block(child);
+                }
+            }
             self.active_blocks[prev_idx].content = RichText::from_plain(&merged);
             let _ = self.store.upsert_block(&self.active_blocks[prev_idx]);
             let _ = self.store.delete_block(block_id);
             self.block_edits.remove(block_id);
+            self.image_path_edits.remove(block_id);
+            self.table_cell_edits.retain(|(bid, _, _), _| bid != block_id);
             let mut prev_edit = TextEdit::new(&merged);
             prev_edit.focused = true;
             prev_edit.set_caret(join_caret);
@@ -292,20 +322,32 @@ impl AppState {
     }
 
     pub fn toggle_todo(&mut self, block_id: &Id) {
+        let before = self.active_blocks.clone();
+        let mut changed = false;
         if let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == block_id)
             && let BlockKind::Todo { checked } = &mut b.kind
         {
             *checked = !*checked;
-            let _ = self.store.upsert_block(b);
+            b.updated_at = now_ms();
+            changed = self.store.upsert_block(b).is_ok();
+        }
+        if changed {
+            self.push_blocks_tx("切换待办", &before, &self.active_blocks, TxSource::User);
         }
     }
 
     pub fn toggle_collapse(&mut self, block_id: &Id) {
+        let before = self.active_blocks.clone();
+        let mut changed = false;
         if let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == block_id)
             && let BlockKind::Toggle { collapsed } = &mut b.kind
         {
             *collapsed = !*collapsed;
-            let _ = self.store.upsert_block(b);
+            b.updated_at = now_ms();
+            changed = self.store.upsert_block(b).is_ok();
+        }
+        if changed {
+            self.push_blocks_tx("折叠/展开块", &before, &self.active_blocks, TxSource::User);
         }
     }
 
@@ -318,13 +360,24 @@ impl AppState {
         } else {
             compute_indent(&self.active_blocks, block_id)
         };
+        let before = self.active_blocks.clone();
         if let Some((new_parent, new_pos)) = next
             && let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == block_id)
         {
             b.parent_block_id = new_parent;
             b.position = new_pos;
-            let _ = self.store.upsert_block(b);
-            self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
+            b.updated_at = now_ms();
+            if self.store.upsert_block(b).is_ok() {
+                self.active_blocks = self.store.list_blocks(&page_id).unwrap_or(before.clone());
+                self.push_blocks_tx(
+                    if outdent { "取消缩进块" } else { "缩进块" },
+                    &before,
+                    &self.active_blocks,
+                    TxSource::User,
+                );
+            } else {
+                self.active_blocks = before;
+            }
         }
     }
 
@@ -362,10 +415,21 @@ impl AppState {
             return;
         };
 
+        let before = self.active_blocks.clone();
         if let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == block_id) {
             b.position = new_pos;
-            let _ = self.store.upsert_block(b);
-            self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
+            b.updated_at = now_ms();
+            if self.store.upsert_block(b).is_ok() {
+                self.active_blocks = self.store.list_blocks(&page_id).unwrap_or(before.clone());
+                self.push_blocks_tx(
+                    if up { "上移块" } else { "下移块" },
+                    &before,
+                    &self.active_blocks,
+                    TxSource::User,
+                );
+            } else {
+                self.active_blocks = before;
+            }
         }
         self.block_menu_id = None;
     }
@@ -375,13 +439,36 @@ impl AppState {
             return;
         };
         let before = self.active_blocks.clone();
+        let deleted_idx = self
+            .active_blocks
+            .iter()
+            .position(|b| &b.id == block_id);
         if self.store.delete_block(block_id).is_ok() {
             self.block_edits.remove(block_id);
+            self.image_path_edits.remove(block_id);
+            self.table_cell_edits.retain(|(bid, _, _), _| bid != block_id);
             self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
             if self.active_blocks.is_empty() {
+                self.focused_block_id = None;
                 self.insert_block_after(None, BlockKind::Paragraph, "");
             } else {
+                if self
+                    .focused_block_id
+                    .as_ref()
+                    .is_none_or(|fid| !self.active_blocks.iter().any(|b| &b.id == fid))
+                {
+                    let idx = deleted_idx
+                        .unwrap_or(0)
+                        .min(self.active_blocks.len().saturating_sub(1));
+                    let fallback_id = self.active_blocks[idx].id.clone();
+                    self.focused_block_id = Some(fallback_id.clone());
+                    for (id, edit) in &mut self.block_edits {
+                        edit.focused = id == &fallback_id;
+                    }
+                    self.title_edit.focused = false;
+                }
                 self.push_blocks_tx("删除块", &before, &self.active_blocks, TxSource::User);
+                self.prune_image_cache();
             }
         }
         self.block_menu_id = None;
@@ -425,6 +512,24 @@ impl AppState {
         match cmd_id {
             "ask_ai" => {
                 self.slash_menu = None;
+                let before = self.active_blocks.clone();
+                if let Some(idx) = self
+                    .active_blocks
+                    .iter()
+                    .position(|b| b.id == block_id)
+                {
+                    self.active_blocks[idx].content = RichText::empty();
+                    self.active_blocks[idx].updated_at = now_ms();
+                    let updated = self.active_blocks[idx].clone();
+                    if self.store.upsert_block(&updated).is_ok() {
+                        self.push_blocks_tx(
+                            "调用 AI 写作",
+                            &before,
+                            &self.active_blocks,
+                            TxSource::User,
+                        );
+                    }
+                }
                 if let Some(e) = self.block_edits.get_mut(&block_id) {
                     *e = TextEdit::new("");
                 }
@@ -487,21 +592,18 @@ impl AppState {
                 };
                 let before = self.active_blocks.clone();
                 self.turn_block_into(&block_id, BlockKind::ColumnList, true);
-                if let (Ok(col_l), Ok(col_r)) = (
-                    self.store.create_block(
-                        &page_id,
-                        Some(block_id.clone()),
-                        None,
-                        BlockKind::Column { ratio: 0.5 },
-                        RichText::empty(),
-                    ),
-                    self.store.create_block(
-                        &page_id,
-                        Some(block_id.clone()),
-                        None,
-                        BlockKind::Column { ratio: 0.5 },
-                        RichText::empty(),
-                    ),
+                if let Ok(col_l) = self.store.create_block(
+                    &page_id,
+                    Some(block_id.clone()),
+                    None,
+                    BlockKind::Column { ratio: 0.5 },
+                    RichText::empty(),
+                ) && let Ok(col_r) = self.store.create_block(
+                    &page_id,
+                    Some(block_id.clone()),
+                    Some(&col_l.id),
+                    BlockKind::Column { ratio: 0.5 },
+                    RichText::empty(),
                 ) {
                     let _ = self.store.create_block(
                         &page_id,
@@ -576,12 +678,15 @@ impl AppState {
                         },
                         true,
                     );
+                    self.rebuild_inline_db_cache();
                     self.reload_sidebar();
                 }
             }
             "full_db" => {
                 self.slash_menu = None;
                 let parent = self.active_page_id.clone();
+                // 先清空触发的 `/full_db` 文本并落库，再跳转到新数据库页，避免垃圾段落残留在原页面
+                self.turn_block_into(&block_id, BlockKind::Paragraph, true);
                 self.create_new_database(parent);
             }
             "divider" => {
@@ -617,6 +722,11 @@ impl AppState {
             .iter()
             .find(|b| &b.id == block_id)
             .is_some_and(|b| b.content.is_empty() && matches!(b.kind, BlockKind::Paragraph));
+        let paste_parent = self
+            .active_blocks
+            .iter()
+            .find(|b| &b.id == block_id)
+            .and_then(|b| b.parent_block_id.clone());
 
         let mut iter = parsed.into_iter();
         let mut anchor = block_id.clone();
@@ -638,7 +748,7 @@ impl AppState {
         for (kind, txt) in iter {
             if let Ok(new_b) = self.store.create_block(
                 &page_id,
-                None,
+                paste_parent.clone(),
                 Some(&anchor),
                 kind,
                 RichText::from_plain(txt),
@@ -793,4 +903,178 @@ impl AppState {
         self.status_toast = Some("已采纳 AI 内容（Cmd+Z 可一键撤销）".to_string());
     }
 
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::state::SlashMenuState;
+
+    #[test]
+    fn backspace_merge_reparents_children_before_delete() {
+        let mut st = AppState::new_in_memory();
+        let page_id = st.active_page_id.clone().unwrap();
+        let b0 = st.active_blocks[0].id.clone();
+        let b1 = st
+            .store
+            .create_block(
+                &page_id,
+                None,
+                Some(&b0),
+                BlockKind::Paragraph,
+                RichText::empty(),
+            )
+            .unwrap();
+        let child = st
+            .store
+            .create_block(
+                &page_id,
+                Some(b1.id.clone()),
+                None,
+                BlockKind::Paragraph,
+                RichText::from_plain("嵌套子块内容"),
+            )
+            .unwrap();
+        st.load_page_view(&page_id);
+        if let Some(ed) = st.block_edits.get_mut(&b1.id) {
+            *ed = TextEdit::new("");
+        }
+        assert!(st.handle_backspace_at_start(&b1.id));
+
+        let blocks = st.store.list_blocks(&page_id).unwrap();
+        assert!(!blocks.iter().any(|b| b.id == b1.id));
+        let surviving_child = blocks.iter().find(|b| b.id == child.id).unwrap();
+        assert_eq!(surviving_child.parent_block_id.as_ref(), Some(&b0));
+        assert_eq!(surviving_child.content.plain_text(), "嵌套子块内容");
+    }
+
+
+    #[test]
+    fn toggle_todo_and_indent_have_undo_redo_roundtrip() {
+        let mut st = AppState::new_in_memory();
+        let page_id = st.active_page_id.clone().unwrap();
+        let b0 = st.active_blocks[0].id.clone();
+        st.turn_block_into(&b0, BlockKind::Todo { checked: false }, true);
+        st.toggle_todo(&b0);
+        assert!(matches!(
+            st.active_blocks.iter().find(|b| b.id == b0).unwrap().kind,
+            BlockKind::Todo { checked: true }
+        ));
+        st.undo();
+        let persisted = st
+            .store
+            .list_blocks(&page_id)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == b0)
+            .unwrap();
+        assert!(matches!(persisted.kind, BlockKind::Todo { checked: false }));
+        st.redo();
+        let persisted = st
+            .store
+            .list_blocks(&page_id)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == b0)
+            .unwrap();
+        assert!(matches!(persisted.kind, BlockKind::Todo { checked: true }));
+
+        st.insert_block_after(Some(&b0), BlockKind::Paragraph, "缩进目标");
+        let b1 = st.active_blocks.iter().find(|b| b.id != b0).unwrap().id.clone();
+        st.indent_block(&b1, false);
+        assert_eq!(
+            st.active_blocks
+                .iter()
+                .find(|b| b.id == b1)
+                .unwrap()
+                .parent_block_id
+                .as_ref(),
+            Some(&b0)
+        );
+        st.undo();
+        let restored = st
+            .store
+            .list_blocks(&page_id)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == b1)
+            .unwrap();
+        assert!(restored.parent_block_id.is_none());
+    }
+
+    #[test]
+    fn columns_slash_command_parents_right_column_and_ask_ai_is_undoable() {
+        let mut st = AppState::new_in_memory();
+        let page_id = st.active_page_id.clone().unwrap();
+        let b0 = st.active_blocks[0].id.clone();
+        st.slash_menu = Some(SlashMenuState {
+            block_id: b0.clone(),
+            query: "columns".into(),
+            selected_idx: 0,
+        });
+        st.execute_slash_command("columns");
+        let blocks = st.store.list_blocks(&page_id).unwrap();
+        assert!(matches!(
+            blocks.iter().find(|b| b.id == b0).unwrap().kind,
+            BlockKind::ColumnList
+        ));
+        let cols: Vec<_> = blocks
+            .iter()
+            .filter(|b| {
+                matches!(b.kind, BlockKind::Column { .. })
+                    && b.parent_block_id.as_ref() == Some(&b0)
+            })
+            .collect();
+        assert_eq!(cols.len(), 2);
+        assert!(blocks.iter().any(|b| {
+            matches!(b.kind, BlockKind::Paragraph)
+                && b.parent_block_id.as_ref() == Some(&cols[1].id)
+                && b.content.plain_text() == st.locale.t("右栏内容…", "Right column…")
+        }));
+
+        if let Some(b) = st.active_blocks.iter_mut().find(|b| b.id == b0) {
+            b.kind = BlockKind::Paragraph;
+            b.content = RichText::from_plain("待 AI 处理的旧内容");
+            st.store.upsert_block(b).unwrap();
+        }
+        st.load_page_view(&page_id);
+        st.slash_menu = Some(SlashMenuState {
+            block_id: b0.clone(),
+            query: "ask_ai".into(),
+            selected_idx: 0,
+        });
+        st.execute_slash_command("ask_ai");
+        assert!(st.inline_ai.is_some());
+        let cleared = st
+            .store
+            .list_blocks(&page_id)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == b0)
+            .unwrap();
+        assert!(cleared.content.plain_text().is_empty());
+        st.undo();
+        let restored = st
+            .store
+            .list_blocks(&page_id)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.id == b0)
+            .unwrap();
+        assert_eq!(restored.content.plain_text(), "待 AI 处理的旧内容");
+    }
+
+    #[test]
+    fn backspace_on_non_editable_block_is_noop() {
+        let mut st = AppState::new_in_memory();
+        let b0 = st.active_blocks[0].id.clone();
+        st.active_blocks[0].kind = BlockKind::Divider;
+        let _ = st.store.upsert_block(&st.active_blocks[0]);
+        st.block_edits.insert(b0.clone(), TextEdit::new(""));
+        let tx_before = st.store.list_recent_tx(100).unwrap().len();
+        assert!(!st.handle_backspace_at_start(&b0));
+        assert!(matches!(st.active_blocks[0].kind, BlockKind::Divider));
+        assert_eq!(st.store.list_recent_tx(100).unwrap().len(), tx_before);
+    }
 }

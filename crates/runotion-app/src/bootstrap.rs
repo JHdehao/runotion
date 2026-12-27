@@ -3,7 +3,7 @@
 use crate::ai_bridge::AiRuntime;
 use crate::state::{AiPanelMode, AppState, NavView};
 use crate::theme::ThemeMode;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 跨平台标准数据目录（iOS / Android / macOS / Windows / Linux XDG）
 pub fn resolve_standard_data_dir() -> PathBuf {
@@ -57,12 +57,104 @@ pub fn resolve_standard_data_dir() -> PathBuf {
     }
 }
 
+/// 词法或规范化后指向同一文件的路径判等（避免 `fs::copy` 截断源库）
+fn same_database_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    fn normalized(p: &Path) -> Option<PathBuf> {
+        let file = p.file_name()?;
+        let parent = p
+            .parent()
+            .filter(|x| !x.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canonical_parent = std::fs::canonicalize(parent).ok()?;
+        Some(canonical_parent.join(file))
+    }
+    match (normalized(a), normalized(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// SQLite 旁路文件（`-wal` / `-shm`）路径
+fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// 将旧版数据库（含 WAL 中尚未 checkpoint 的已提交写入）原子迁移到目标路径：
+/// 先写入同目录临时文件，再按「WAL → 主库」顺序 rename 发布，失败时清理临时文件并返回错误以便下次重试。
+fn migrate_legacy_db(legacy: &Path, target: &Path) -> std::io::Result<bool> {
+    if target.exists() || !legacy.is_file() || same_database_path(legacy, target) {
+        return Ok(false);
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let Some(file_name) = target.file_name() else {
+        return Ok(false);
+    };
+    let name = file_name.to_string_lossy();
+    let tmp_main = parent.join(format!("{name}.migrating"));
+    let tmp_wal = parent.join(format!("{name}.migrating-wal"));
+    let target_wal = sqlite_sidecar(target, "-wal");
+    // 清理上次中断遗留的半成品
+    let _ = std::fs::remove_file(&tmp_main);
+    let _ = std::fs::remove_file(&tmp_wal);
+
+    let result = (|| -> std::io::Result<()> {
+        std::fs::copy(legacy, &tmp_main)?;
+        let legacy_wal = sqlite_sidecar(legacy, "-wal");
+        let has_wal = legacy_wal.is_file();
+        if has_wal {
+            std::fs::copy(&legacy_wal, &tmp_wal)?;
+        }
+        // 先发布 WAL 再发布主库，避免出现「主库已就位但 WAL 缺失」的半迁移状态
+        let _ = std::fs::remove_file(&target_wal);
+        if has_wal {
+            std::fs::rename(&tmp_wal, &target_wal)?;
+        }
+        match std::fs::rename(&tmp_main, target) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if has_wal {
+                    let _ = std::fs::remove_file(&target_wal);
+                }
+                Err(e)
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_main);
+        let _ = std::fs::remove_file(&tmp_wal);
+    }
+    result.map(|()| true)
+}
+
 pub fn default_db_path() -> PathBuf {
     if let Ok(custom) = std::env::var("RUNOTION_DB_PATH") {
-        return PathBuf::from(custom);
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                eprintln!(
+                    "Runotion: 无法创建自定义数据库目录 ({}): {e}",
+                    parent.display()
+                );
+            }
+            return path;
+        }
     }
     let dir = resolve_standard_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("Runotion: 无法创建数据目录 ({}): {e}", dir.display());
+    }
     let target = dir.join("runotion.db");
     // 平滑迁移：旧版工作目录 data/runotion.db 存在且目标缺失时复制（保留旧文件）
     if !target.exists() {
@@ -70,11 +162,27 @@ pub fn default_db_path() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("data")
             .join("runotion.db");
-        if legacy.exists() && legacy != target {
-            let _ = std::fs::copy(&legacy, &target);
+        if let Err(e) = migrate_legacy_db(&legacy, &target) {
+            eprintln!(
+                "Runotion: 迁移旧版数据库失败 ({} -> {}): {e}",
+                legacy.display(),
+                target.display()
+            );
         }
     }
     target
+}
+
+/// 英文演示场景的固定引用列表（页面可能因种子写入失败为空，禁止直接下标越界 panic）
+fn english_demo_citations(st: &AppState) -> Vec<(runotion_core::Id, String)> {
+    let mut citations = Vec::new();
+    if let Some(first) = st.pages.first() {
+        citations.push((first.id.clone(), "Welcome to Runotion".to_string()));
+    }
+    if let Some(second) = st.pages.get(1) {
+        citations.push((second.id.clone(), "Product Roadmap & Goals".to_string()));
+    }
+    citations
 }
 
 /// 将内存演示工作区切换为纯英文演示内容（供英文 README 截图与英文产品宣传视频）
@@ -188,10 +296,7 @@ pub fn initial_state_from_env() -> AppState {
                 text: "Key takeaways from your workspace:\n\n1. Local-first SQLite WAL + FTS5 storage with zero cloud lock-in;\n2. Native streaming AI agent with citations and single-step ⌘Z undo.".to_string(),
                 tool_steps: Vec::new(),
                 tools_expanded: false,
-                citation_page_ids: vec![
-                    (st.pages[0].id.clone(), "Welcome to Runotion".to_string()),
-                    (st.pages[1].id.clone(), "Product Roadmap & Goals".to_string()),
-                ],
+                citation_page_ids: english_demo_citations(&st),
                 streaming: false,
             });
             st.ai.route_label = "Local LLM".to_string();
@@ -581,10 +686,7 @@ pub fn initial_state_from_env() -> AppState {
                 text: "I searched your local SQLite FTS5 index and drafted 3 Q1 milestones:\n\n1. **Pure Rust GPU UI**: Zero Electron, instant startup, unified 24×24 SVG icons;\n2. **Local AI + MCP**: Stream from Ollama/vLLM/OpenAI/Claude & expose `:8789/mcp`;\n3. **Multi-Device Sync**: Self-hosted HLC sync across Desktop & iOS.".to_string(),
                 tool_steps: vec!["search_workspace(\"architecture\") -> 3 hits".to_string()],
                 tools_expanded: true,
-                citation_page_ids: vec![
-                    (st.pages[0].id.clone(), "Welcome to Runotion".to_string()),
-                    (st.pages[1].id.clone(), "Product Roadmap & Goals".to_string()),
-                ],
+                citation_page_ids: english_demo_citations(&st),
                 streaming: false,
             });
             st
@@ -739,6 +841,86 @@ pub fn initial_state_from_env() -> AppState {
             }
             st
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "runotion-bootstrap-{tag}-{}-{}",
+                std::process::id(),
+                runotion_core::now_ms()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            Self(base)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn migrates_main_and_wal_sidecar_atomically() {
+        let dir = TempDir::new("wal");
+        let legacy = dir.path().join("legacy.db");
+        let target = dir.path().join("runotion.db");
+        std::fs::write(&legacy, b"main-db").unwrap();
+        std::fs::write(sqlite_sidecar(&legacy, "-wal"), b"wal-bytes").unwrap();
+        std::fs::write(sqlite_sidecar(&legacy, "-shm"), b"shm-bytes").unwrap();
+
+        assert!(migrate_legacy_db(&legacy, &target).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"main-db");
+        assert_eq!(
+            std::fs::read(sqlite_sidecar(&target, "-wal")).unwrap(),
+            b"wal-bytes"
+        );
+        assert!(!sqlite_sidecar(&target, "-shm").exists());
+        // 目标已存在时不重复覆盖
+        std::fs::write(&target, b"newer-target").unwrap();
+        assert!(!migrate_legacy_db(&legacy, &target).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"newer-target");
+        assert!(!dir.path().join("runotion.db.migrating").exists());
+        assert!(!dir.path().join("runotion.db.migrating-wal").exists());
+    }
+
+    #[test]
+    fn same_file_spelling_never_truncates_source() {
+        let dir = TempDir::new("same");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let legacy = sub.join("same.db");
+        std::fs::write(&legacy, b"precious").unwrap();
+        let alias = dir.path().join("sub").join("..").join("sub").join("same.db");
+        assert!(same_database_path(&legacy, &alias));
+
+        assert!(!migrate_legacy_db(&legacy, &alias).unwrap());
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn migration_failure_returns_err_and_cleans_temp_files() {
+        let dir = TempDir::new("fail");
+        let legacy = dir.path().join("legacy.db");
+        std::fs::write(&legacy, b"main-db").unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"file").unwrap();
+        let target = blocker.join("runotion.db");
+        assert!(migrate_legacy_db(&legacy, &target).is_err());
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"main-db");
     }
 }
 

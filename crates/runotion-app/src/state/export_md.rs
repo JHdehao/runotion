@@ -12,6 +12,7 @@ impl AppState {
     /// 将当前打开页面渲染为标准 Markdown 文本（供剪贴板复制与单页导出共用）
     pub fn active_page_markdown(&mut self) -> Result<String, String> {
         self.flush_edits_to_store();
+        self.flush_peek_edits();
         let page = self
             .active_page()
             .cloned()
@@ -57,6 +58,7 @@ impl AppState {
         parent_dir: Option<&Path>,
     ) -> Result<ExportReport, String> {
         self.flush_edits_to_store();
+        self.flush_peek_edits();
         let data_root = crate::resolve_standard_data_dir();
         let base_dir = match parent_dir {
             Some(dir) => dir.to_path_buf(),
@@ -86,33 +88,72 @@ impl AppState {
         Ok(report)
     }
 
+    /// 将异步/同步导出结果统一归约到状态栏提示
+    pub fn apply_markdown_export_result(&mut self, result: Result<ExportReport, String>) {
+        let msg = match result {
+            Ok(report) => match self.locale {
+                Locale::ZhCn => format!(
+                    "已导出 Markdown 文件夹：{}（{} 页 · {} 数据库 · {} 附件）",
+                    report.output_dir.display(),
+                    report.pages_exported,
+                    report.databases_exported,
+                    report.assets_copied
+                ),
+                Locale::EnUs => format!(
+                    "Exported Markdown folder: {} ({} pages · {} DBs · {} assets)",
+                    report.output_dir.display(),
+                    report.pages_exported,
+                    report.databases_exported,
+                    report.assets_copied
+                ),
+            },
+            Err(e) => match self.locale {
+                Locale::ZhCn => format!("导出 Markdown 失败：{e}"),
+                Locale::EnUs => format!("Markdown export failed: {e}"),
+            },
+        };
+        self.status_toast = Some(msg.clone());
+        self.sync_status = Some(msg);
+    }
+
     /// 触发系统文件夹选择回调后的导出入口（系统弹窗不可用时自动落默认目录）
     pub fn handle_export_markdown_dialog_result(
         &mut self,
         res: Result<Option<std::path::PathBuf>, rune::FileDialogError>,
     ) {
-        match res {
-            Ok(Some(dir)) => {
-                if let Err(e) = self.export_markdown_folder(Some(&dir)) {
-                    let msg = match self.locale {
-                        Locale::ZhCn => format!("导出 Markdown 失败：{e}"),
-                        Locale::EnUs => format!("Markdown export failed: {e}"),
-                    };
-                    self.status_toast = Some(msg.clone());
-                    self.sync_status = Some(msg);
-                }
+        let parent = match res {
+            Ok(Some(dir)) => Some(dir),
+            Ok(None) => return,
+            Err(_) => None,
+        };
+        self.flush_edits_to_store();
+        self.flush_peek_edits();
+        // 桌面/移动真机：后台线程导出，完成后经 AppHandle 回灌 UI 线程，避免大数据集阻塞渲染
+        if let Some(dispatch) = self.ai.ui_dispatcher() {
+            self.status_toast = Some(
+                self.locale
+                    .t("正在导出 Markdown…", "Exporting Markdown…")
+                    .to_string(),
+            );
+            self.sync_status = self.status_toast.clone();
+            let store = std::sync::Arc::clone(&self.store);
+            let data_root = crate::resolve_standard_data_dir();
+            let base_dir = parent.unwrap_or_else(|| data_root.join("exports"));
+            let out_dir = base_dir.join(format!("runotion-markdown-{}", now_ms()));
+            let spawned = rune::task::spawn("runotion-export", move || {
+                let result = export_workspace_markdown(store.as_ref(), &out_dir, Some(&data_root))
+                    .map_err(|e| e.to_string());
+                dispatch(Box::new(move |s: &mut AppState| {
+                    s.apply_markdown_export_result(result)
+                }));
+            });
+            if let Err(e) = spawned {
+                self.apply_markdown_export_result(Err(format!("无法启动导出线程：{e}")));
             }
-            Ok(None) => {}
-            Err(_) => {
-                if let Err(e) = self.export_markdown_folder(None) {
-                    let msg = match self.locale {
-                        Locale::ZhCn => format!("导出 Markdown 失败：{e}"),
-                        Locale::EnUs => format!("Markdown export failed: {e}"),
-                    };
-                    self.status_toast = Some(msg.clone());
-                    self.sync_status = Some(msg);
-                }
-            }
+            return;
         }
+        // 无头测试 / 截图场景：同步执行并复用同一归约入口
+        let result = self.export_markdown_folder(parent.as_deref());
+        self.apply_markdown_export_result(result);
     }
 }

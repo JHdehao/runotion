@@ -3,11 +3,23 @@
 use super::AppState;
 use crate::i18n::Locale;
 use rune::{ImageLimits, Pixels, TextEdit, raster_rgba_contain};
-use runotion_core::{BlockKind, Id, PageCover, RichText, Store, TxSource};
+use runotion_core::{BlockKind, Id, PageCover, RichText, Store, TxSource, now_ms};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const MAX_IMAGE_FILE_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_IMAGE_DECODE_SIDE: u32 = 1600;
+/// 解码像素缓存硬上限（每张最大约 10 MB），超出时淘汰非当前引用项
+const MAX_IMAGE_CACHE_ENTRIES: usize = 24;
+
+/// Windows 使用 explorer 直接打开本地附件，避免经由 cmd.exe 解析用户可控路径中的元字符
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WINDOWS_OPEN_PROGRAM: &str = "explorer";
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_open_command_args(path: &Path) -> Vec<std::ffi::OsString> {
+    vec![path.as_os_str().to_os_string()]
+}
 
 #[derive(Clone)]
 pub enum CachedImage {
@@ -150,23 +162,55 @@ impl AppState {
         };
         match self.import_file_to_media_dir(source_path) {
             Ok((file_id, rel, orig_name)) => {
+                let media_path = crate::resolve_standard_data_dir().join(&rel);
+                let Some(idx) = self
+                    .active_blocks
+                    .iter()
+                    .position(|b| &b.id == block_id)
+                else {
+                    let _ = std::fs::remove_file(&media_path);
+                    self.status_toast = Some(match self.locale {
+                        Locale::ZhCn => "附加文件失败：找不到目标块".to_string(),
+                        Locale::EnUs => "Failed to attach file: target block not found".to_string(),
+                    });
+                    return;
+                };
                 let before = self.active_blocks.clone();
-                if let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == block_id) {
-                    b.kind = BlockKind::File {
-                        file_id: Some(file_id),
-                        name: orig_name.clone(),
-                    };
-                    b.content = RichText::from_plain(&rel);
-                    let updated = b.clone();
-                    let _ = self.store.upsert_block(&updated);
+                let mut updated = self.active_blocks[idx].clone();
+                updated.kind = BlockKind::File {
+                    file_id: Some(file_id),
+                    name: orig_name.clone(),
+                };
+                updated.content = RichText::from_plain(&rel);
+                updated.updated_at = now_ms();
+                match self.store.upsert_block(&updated) {
+                    Ok(_) => {
+                        if let Ok(blocks) = self.store.list_blocks(&page_id) {
+                            self.active_blocks = blocks;
+                        } else {
+                            self.active_blocks[idx] = updated;
+                        }
+                        self.push_blocks_tx(
+                            "附加文件",
+                            &before,
+                            &self.active_blocks,
+                            TxSource::User,
+                        );
+                        self.promote_ephemeral_if_edited();
+                        self.status_toast = Some(match self.locale {
+                            Locale::ZhCn => format!("已附加文件：{orig_name}"),
+                            Locale::EnUs => format!("Attached file: {orig_name}"),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&media_path);
+                        self.active_blocks = before;
+                        self.status_toast = Some(match self.locale {
+                            Locale::ZhCn => format!("附加文件失败：{e}"),
+                            Locale::EnUs => format!("Failed to attach file: {e}"),
+                        });
+                    }
                 }
-                self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
-                self.push_blocks_tx("附加文件", &before, &self.active_blocks, TxSource::User);
-                self.promote_ephemeral_if_edited();
-                self.status_toast = Some(match self.locale {
-                    Locale::ZhCn => format!("已附加文件：{orig_name}"),
-                    Locale::EnUs => format!("Attached file: {orig_name}"),
-                });
             }
             Err(e) => {
                 self.status_toast = Some(match self.locale {
@@ -177,29 +221,53 @@ impl AppState {
         }
     }
 
-    /// 在指定块之后直接插入一个本地文件附件块
-    pub fn insert_file_block_from_path(&mut self, after_id: Option<&Id>, source_path: &Path) {
-        let Some(page_id) = self.active_page_id.clone() else {
-            return;
-        };
-        if let Ok((file_id, rel, orig_name)) = self.import_file_to_media_dir(source_path) {
-            let before = self.active_blocks.clone();
-            if let Ok(blk) = self.store.create_block(
-                &page_id,
-                None,
-                after_id,
-                BlockKind::File {
-                    file_id: Some(file_id),
-                    name: orig_name,
-                },
-                RichText::from_plain(&rel),
-            ) {
-                self.block_edits.insert(blk.id, TextEdit::new(""));
-                self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
-                self.push_blocks_tx("插入文件附件", &before, &self.active_blocks, TxSource::User);
-                self.promote_ephemeral_if_edited();
+    /// 在指定块之后直接插入一个本地文件附件块，成功时返回新块 ID
+    pub fn insert_file_block_from_path(&mut self, after_id: Option<&Id>, source_path: &Path) -> Option<Id> {
+        let page_id = self.active_page_id.clone()?;
+        let (file_id, rel, orig_name) = match self.import_file_to_media_dir(source_path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("附加文件失败：{e}"),
+                    Locale::EnUs => format!("Failed to attach file: {e}"),
+                });
+                return None;
             }
+        };
+        let media_path = crate::resolve_standard_data_dir().join(&rel);
+        let before = self.active_blocks.clone();
+        let blk = match self.store.create_block(
+            &page_id,
+            None,
+            after_id,
+            BlockKind::File {
+                file_id: Some(file_id),
+                name: orig_name,
+            },
+            RichText::from_plain(&rel),
+        ) {
+            Ok(blk) => blk,
+            Err(e) => {
+                let _ = std::fs::remove_file(&media_path);
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("插入附件失败：{e}"),
+                    Locale::EnUs => format!("Failed to insert attachment: {e}"),
+                });
+                return None;
+            }
+        };
+        let new_id = blk.id.clone();
+        self.block_edits.insert(new_id.clone(), TextEdit::new(""));
+        if let Ok(blocks) = self.store.list_blocks(&page_id) {
+            self.active_blocks = blocks;
+        } else {
+            let mut blocks = before.clone();
+            blocks.push(blk);
+            self.active_blocks = blocks;
         }
+        self.push_blocks_tx("插入文件附件", &before, &self.active_blocks, TxSource::User);
+        self.promote_ephemeral_if_edited();
+        Some(new_id)
     }
 
     /// 使用系统默认应用打开文件附件块对应的本地文件
@@ -207,6 +275,14 @@ impl AppState {
         let Some(b) = self.active_blocks.iter().find(|b| &b.id == block_id) else {
             return;
         };
+        if !matches!(b.kind, BlockKind::File { .. }) {
+            self.status_toast = Some(
+                self.locale
+                    .t("该块不是文件附件", "This block is not a file attachment")
+                    .to_string(),
+            );
+            return;
+        }
         let rel = b.content.plain_text();
         let Some(path) = resolve_image_path(&rel) else {
             self.status_toast = Some(
@@ -217,18 +293,45 @@ impl AppState {
             return;
         };
         #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&path).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
+        let open_result = std::process::Command::new("open")
             .arg(&path)
-            .spawn();
-        self.status_toast = Some(match self.locale {
-            Locale::ZhCn => format!("已打开附件：{}", path.display()),
-            Locale::EnUs => format!("Opened attachment: {}", path.display()),
-        });
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        #[cfg(target_os = "linux")]
+        let open_result = std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        #[cfg(target_os = "windows")]
+        let open_result = std::process::Command::new(WINDOWS_OPEN_PROGRAM)
+            .args(windows_open_command_args(&path))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let open_result: Result<(), String> = Err(self
+            .locale
+            .t(
+                "当前平台不支持用外部应用打开附件",
+                "Opening local attachments is not supported on this platform",
+            )
+            .to_string());
+        match open_result {
+            Ok(()) => {
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("已打开附件：{}", path.display()),
+                    Locale::EnUs => format!("Opened attachment: {}", path.display()),
+                });
+            }
+            Err(e) => {
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("无法打开附件：{e}"),
+                    Locale::EnUs => format!("Failed to open attachment: {e}"),
+                });
+            }
+        }
     }
     /// 将本地图片复制到 `<data_dir>/media/<id>.<ext>` 并预解码进内存缓存
     pub fn import_image_to_media_dir(
@@ -271,11 +374,68 @@ impl AppState {
                 height: h,
             },
         );
+        self.enforce_image_cache_cap(Some(&rel));
         Ok((file_id, rel, caption))
+    }
+
+    /// 当前页面 / 侧栏预览 / 行 Peek 引用的图片缓存键集合
+    fn referenced_image_keys(&self) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        let collect_blocks = |blocks: &[runotion_core::Block], keys: &mut HashSet<String>| {
+            for b in blocks {
+                if let BlockKind::Image {
+                    url: Some(url), ..
+                } = &b.kind
+                    && !url.trim().is_empty()
+                {
+                    keys.insert(url.clone());
+                }
+            }
+        };
+        collect_blocks(&self.active_blocks, &mut keys);
+        if let Some(peek) = &self.page_peek {
+            collect_blocks(&peek.blocks, &mut keys);
+        }
+        if let Some(peek) = &self.row_peek {
+            collect_blocks(&peek.blocks, &mut keys);
+        }
+        if let Some(PageCover::File { file_id, .. }) =
+            self.active_page().and_then(|p| p.cover.clone())
+            && let Some(rel) = find_cover_file_rel(&file_id)
+        {
+            keys.insert(rel);
+        }
+        keys
+    }
+
+    /// 淘汰当前页面不再引用的缓存项，防止跨页面累积像素长期占满内存
+    pub fn prune_image_cache(&mut self) {
+        let referenced = self.referenced_image_keys();
+        self.image_cache.retain(|k, _| referenced.contains(k));
+        self.enforce_image_cache_cap(None);
+    }
+
+    /// 缓存条数硬上限：超出时淘汰未被保护的最新/任意无关条目
+    fn enforce_image_cache_cap(&mut self, keep_key: Option<&str>) {
+        if self.image_cache.len() <= MAX_IMAGE_CACHE_ENTRIES {
+            return;
+        }
+        let excess = self.image_cache.len() - MAX_IMAGE_CACHE_ENTRIES;
+        let victims: Vec<String> = self
+            .image_cache
+            .keys()
+            .filter(|k| Some(k.as_str()) != keep_key)
+            .take(excess)
+            .cloned()
+            .collect();
+        for victim in victims {
+            self.image_cache.remove(&victim);
+        }
     }
 
     /// 预解码当前活动页面中所有图片块，保证渲染阶段 O(1) 零阻塞命中缓存
     pub fn preload_active_page_images(&mut self) {
+        self.prune_image_cache();
         let urls: Vec<String> = self
             .active_blocks
             .iter()
@@ -315,6 +475,7 @@ impl AppState {
             ),
         };
         self.image_cache.insert(url.to_string(), cached);
+        self.enforce_image_cache_cap(Some(url));
     }
 
     /// 为已有图片块绑定或更换本地图片
@@ -324,39 +485,79 @@ impl AppState {
         };
         match self.import_image_to_media_dir(source_path) {
             Ok((file_id, rel, default_caption)) => {
+                let Some(idx) = self
+                    .active_blocks
+                    .iter()
+                    .position(|b| &b.id == block_id)
+                else {
+                    let _ = std::fs::remove_file(
+                        crate::resolve_standard_data_dir().join(&rel),
+                    );
+                    self.image_cache.remove(&rel);
+                    self.status_toast = Some(match self.locale {
+                        Locale::ZhCn => "插入图片失败：找不到目标块".to_string(),
+                        Locale::EnUs => "Failed to insert image: target block not found".to_string(),
+                    });
+                    return;
+                };
                 let before = self.active_blocks.clone();
-                if let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == block_id) {
-                    let prev_cap = match &b.kind {
-                        BlockKind::Image { caption, .. } if !caption.trim().is_empty() => {
-                            caption.clone()
+                let mut updated = self.active_blocks[idx].clone();
+                let prev_cap = match &updated.kind {
+                    BlockKind::Image { caption, .. } if !caption.trim().is_empty() => {
+                        caption.clone()
+                    }
+                    _ => default_caption,
+                };
+                let width_pct = match &updated.kind {
+                    BlockKind::Image { width_pct, .. } if *width_pct >= 25 => *width_pct,
+                    _ => 100,
+                };
+                updated.kind = BlockKind::Image {
+                    file_id: Some(file_id),
+                    url: Some(rel.clone()),
+                    caption: prev_cap.clone(),
+                    width_pct,
+                };
+                updated.updated_at = now_ms();
+                match self.store.upsert_block(&updated) {
+                    Ok(_) => {
+                        if let Ok(blocks) = self.store.list_blocks(&page_id) {
+                            self.active_blocks = blocks;
+                        } else {
+                            self.active_blocks[idx] = updated;
                         }
-                        _ => default_caption,
-                    };
-                    let width_pct = match &b.kind {
-                        BlockKind::Image { width_pct, .. } if *width_pct >= 25 => *width_pct,
-                        _ => 100,
-                    };
-                    b.kind = BlockKind::Image {
-                        file_id: Some(file_id),
-                        url: Some(rel),
-                        caption: prev_cap.clone(),
-                        width_pct,
-                    };
-                    let updated = b.clone();
-                    let _ = self.store.upsert_block(&updated);
-                    let mut cap_edit = TextEdit::new(&prev_cap);
-                    cap_edit.set_single_line(true);
-                    self.block_edits.insert(block_id.clone(), cap_edit);
-                    self.image_path_edits.remove(block_id);
+                        let mut cap_edit = TextEdit::new(&prev_cap);
+                        cap_edit.set_single_line(true);
+                        self.block_edits.insert(block_id.clone(), cap_edit);
+                        self.image_path_edits.remove(block_id);
+                        self.push_blocks_tx(
+                            "插入图片",
+                            &before,
+                            &self.active_blocks,
+                            TxSource::User,
+                        );
+                        self.promote_ephemeral_if_edited();
+                        self.status_toast = Some(
+                            self.locale
+                                .t(
+                                    "图片已插入并存入本地媒体库",
+                                    "Image inserted into local media library",
+                                )
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(
+                            crate::resolve_standard_data_dir().join(&rel),
+                        );
+                        self.image_cache.remove(&rel);
+                        self.active_blocks = before;
+                        self.status_toast = Some(match self.locale {
+                            Locale::ZhCn => format!("插入图片失败：{e}"),
+                            Locale::EnUs => format!("Failed to insert image: {e}"),
+                        });
+                    }
                 }
-                self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
-                self.push_blocks_tx("插入图片", &before, &self.active_blocks, TxSource::User);
-                self.promote_ephemeral_if_edited();
-                self.status_toast = Some(
-                    self.locale
-                        .t("图片已插入并存入本地媒体库", "Image inserted into local media library")
-                        .to_string(),
-                );
             }
             Err(e) => {
                 self.status_toast = Some(match self.locale {
@@ -381,39 +582,59 @@ impl AppState {
         self.set_block_image_from_path(block_id, &path);
     }
 
-    /// 在指定块之后直接插入一张已选定的本地图片块
-    pub fn insert_image_block_from_path(&mut self, after_id: Option<&Id>, source_path: &Path) {
-        let Some(page_id) = self.active_page_id.clone() else {
-            return;
-        };
+    /// 在指定块之后直接插入一张已选定的本地图片块，成功时返回新块 ID
+    pub fn insert_image_block_from_path(&mut self, after_id: Option<&Id>, source_path: &Path) -> Option<Id> {
+        let page_id = self.active_page_id.clone()?;
         match self.import_image_to_media_dir(source_path) {
             Ok((file_id, rel, caption)) => {
                 let before = self.active_blocks.clone();
-                if let Ok(blk) = self.store.create_block(
+                let created = self.store.create_block(
                     &page_id,
                     None,
                     after_id,
                     BlockKind::Image {
                         file_id: Some(file_id),
-                        url: Some(rel),
+                        url: Some(rel.clone()),
                         caption: caption.clone(),
                         width_pct: 100,
                     },
                     RichText::empty(),
-                ) {
-                    let mut cap_edit = TextEdit::new(&caption);
-                    cap_edit.set_single_line(true);
-                    self.block_edits.insert(blk.id.clone(), cap_edit);
-                    self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
-                    self.push_blocks_tx("插入图片", &before, &self.active_blocks, TxSource::User);
-                    self.promote_ephemeral_if_edited();
+                );
+                let blk = match created {
+                    Ok(blk) => blk,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(
+                            crate::resolve_standard_data_dir().join(&rel),
+                        );
+                        self.image_cache.remove(&rel);
+                        self.status_toast = Some(match self.locale {
+                            Locale::ZhCn => format!("插入图片失败：{e}"),
+                            Locale::EnUs => format!("Failed to insert image: {e}"),
+                        });
+                        return None;
+                    }
+                };
+                let new_id = blk.id.clone();
+                let mut cap_edit = TextEdit::new(&caption);
+                cap_edit.set_single_line(true);
+                self.block_edits.insert(new_id.clone(), cap_edit);
+                if let Ok(blocks) = self.store.list_blocks(&page_id) {
+                    self.active_blocks = blocks;
+                } else {
+                    let mut blocks = before.clone();
+                    blocks.push(blk);
+                    self.active_blocks = blocks;
                 }
+                self.push_blocks_tx("插入图片", &before, &self.active_blocks, TxSource::User);
+                self.promote_ephemeral_if_edited();
+                Some(new_id)
             }
             Err(e) => {
                 self.status_toast = Some(match self.locale {
                     Locale::ZhCn => format!("插入图片失败：{e}"),
                     Locale::EnUs => format!("Failed to insert image: {e}"),
                 });
+                None
             }
         }
     }
@@ -421,14 +642,41 @@ impl AppState {
     /// 调整图片块显示宽度比例（50% / 75% / 100%）
     pub fn set_block_image_width(&mut self, block_id: &Id, width_pct: u8) {
         let clamped = width_pct.clamp(30, 100);
-        if let Some(b) = self.active_blocks.iter_mut().find(|b| &b.id == block_id)
-            && let BlockKind::Image {
-                width_pct: ref mut w,
-                ..
-            } = b.kind
+        let Some(idx) = self
+            .active_blocks
+            .iter()
+            .position(|b| &b.id == block_id)
+        else {
+            return;
+        };
+        if !matches!(self.active_blocks[idx].kind, BlockKind::Image { .. }) {
+            return;
+        }
+        let before = self.active_blocks.clone();
+        let mut updated = self.active_blocks[idx].clone();
+        if let BlockKind::Image {
+            width_pct: ref mut w, ..
+        } = updated.kind
         {
+            if *w == clamped {
+                return;
+            }
             *w = clamped;
-            let _ = self.store.upsert_block(b);
+        }
+        updated.updated_at = now_ms();
+        match self.store.upsert_block(&updated) {
+            Ok(_) => {
+                self.active_blocks[idx] = updated;
+                self.push_blocks_tx("调整图片宽度", &before, &self.active_blocks, TxSource::User);
+                self.promote_ephemeral_if_edited();
+            }
+            Err(e) => {
+                self.active_blocks = before;
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("调整图片宽度失败：{e}"),
+                    Locale::EnUs => format!("Failed to resize image: {e}"),
+                });
+            }
         }
     }
 
@@ -445,19 +693,15 @@ impl AppState {
         let mut inserted_imgs = 0usize;
         let mut inserted_files = 0usize;
         for p in valid_files {
-            let prev_len = self.active_blocks.len();
-            if is_supported_image_path(p) {
-                self.insert_image_block_from_path(after_id.as_ref(), p);
-                if self.active_blocks.len() > prev_len {
-                    inserted_imgs += 1;
-                    after_id = self.active_blocks.last().map(|b| b.id.clone());
-                }
+            let inserted = if is_supported_image_path(p) {
+                self.insert_image_block_from_path(after_id.as_ref(), p)
+                    .inspect(|_| inserted_imgs += 1)
             } else {
-                self.insert_file_block_from_path(after_id.as_ref(), p);
-                if self.active_blocks.len() > prev_len {
-                    inserted_files += 1;
-                    after_id = self.active_blocks.last().map(|b| b.id.clone());
-                }
+                self.insert_file_block_from_path(after_id.as_ref(), p)
+                    .inspect(|_| inserted_files += 1)
+            };
+            if let Some(new_id) = inserted {
+                after_id = Some(new_id);
             }
         }
         if inserted_imgs + inserted_files > 0 {
@@ -470,5 +714,20 @@ impl AppState {
                 ),
             });
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_open_never_shells_through_cmd() {
+        let path = Path::new(r"C:\Users\me\AppData\media\a&calc.exe");
+        assert_eq!(WINDOWS_OPEN_PROGRAM, "explorer");
+        let args = windows_open_command_args(path);
+        assert_eq!(args, vec![path.as_os_str().to_os_string()]);
+        assert!(args.iter().all(|a| a != "/C" && a != "start"));
     }
 }

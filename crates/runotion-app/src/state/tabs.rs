@@ -5,7 +5,27 @@ use super::{
     PREF_RECENT_PAGES, SettingsTab, TabTarget, WorkspaceTab,
 };
 use rune::TextEdit;
-use runotion_core::{BlockKind, Id, Page, PageKind, Store};
+use runotion_core::{Block, BlockKind, Id, Page, PageKind, Store};
+
+/// 判断从存储读出的块列表是否为空/仅空白且无媒体块（用于判定未编辑空白新建页）
+fn stored_blocks_are_blank(blocks: &[Block]) -> bool {
+    blocks.len() <= 1
+        && blocks.iter().all(|b| {
+            b.content.plain_text().trim().is_empty()
+                && !matches!(
+                    b.kind,
+                    BlockKind::Image { .. } | BlockKind::InlineDatabase { .. }
+                )
+        })
+}
+
+/// 读库失败时保守判定为非空白页，防止瞬时错误导致页面被误删
+fn stored_blocks_are_blank_result(result: runotion_core::CoreResult<Vec<Block>>) -> bool {
+    match result {
+        Ok(blocks) => stored_blocks_are_blank(&blocks),
+        Err(_) => false,
+    }
+}
 
 impl AppState {
     pub fn recent_pages(&self) -> Vec<&Page> {
@@ -72,12 +92,7 @@ impl AppState {
             if !page.title.trim().is_empty() {
                 return false;
             }
-            let blocks = self.store.list_blocks(page_id).unwrap_or_default();
-            blocks.len() <= 1
-                && blocks.iter().all(|b| {
-                    b.content.plain_text().trim().is_empty()
-                        && !matches!(b.kind, BlockKind::Image { .. } | BlockKind::InlineDatabase { .. })
-                })
+            stored_blocks_are_blank_result(self.store.list_blocks(page_id))
         }
     }
 
@@ -127,6 +142,7 @@ impl AppState {
                 .any(|t| &t.id == aid && t.target == target_blank)
         });
         self.tabs.retain(|t| t.target != target_blank);
+        let mut clear_active_after_reload = false;
         if self.tabs.is_empty() {
             let fallback = WorkspaceTab {
                 id: Id::new(),
@@ -135,12 +151,28 @@ impl AppState {
             self.active_tab_id = Some(fallback.id.clone());
             self.tabs.push(fallback);
         } else if removed_active {
-            self.active_tab_id = self.tabs.last().map(|t| t.id.clone());
+            // 被移除的是活动标签：清空活动标签，由后续 sync_active_tab_target / activate_tab 决定新目标，
+            // 绝不改写其它既有标签页的 target（否则会丢失用户原标签页的页面）
+            self.active_tab_id = None;
+            clear_active_after_reload = true;
         }
 
         self.reload_sidebar();
+        // reload_sidebar 在活动标签缺失时会回填首个标签，这里恢复为空以让调用方正确激活/新建目标标签
+        if clear_active_after_reload {
+            self.active_tab_id = None;
+        }
         if self.active_page_id.as_ref() == Some(&blank_id) {
-            self.active_page_id = self.pages.first().map(|p| p.id.clone());
+            // 被销毁空白页仍是当前视图：同步清空视图缓冲并置空 active_page_id，
+            // 防止后续 flush_edits_to_store 把空白标题/内容写到别的页面上
+            self.active_page_id = None;
+            self.title_edit = TextEdit::new("");
+            self.active_blocks.clear();
+            self.block_edits.clear();
+            self.image_path_edits.clear();
+            self.table_cell_edits.clear();
+            self.focused_block_id = None;
+            self.active_backlinks.clear();
         }
     }
 
@@ -200,7 +232,10 @@ impl AppState {
         self.settings_tab = tab;
         if tab == SettingsTab::Ai {
             self.ai_settings = AiSettingsDraft::from_route(&self.ai.route, self.ai.allow_writes);
+            self.ai_key_revealed = false;
         } else if tab == SettingsTab::Sync {
+            self.sync_token_edit = TextEdit::new("");
+            self.sync_token_revealed = false;
             self.sync_pending_count = self
                 .store
                 .list_pending_sync_ops(500)
@@ -255,23 +290,35 @@ impl AppState {
         }
     }
 
-    fn apply_tab_target(&mut self, target: TabTarget, record_history: bool) {
+    pub(super) fn apply_tab_target(&mut self, target: TabTarget, record_history: bool) {
         self.flush_edits_to_store();
-        match &target {
-            TabTarget::Page(pid) => {
-                if self.pages.iter().any(|p| &p.id == pid) {
-                    self.load_page_view(pid);
-                } else {
-                    self.nav_view = NavView::Home;
-                }
+        // 目标页面已被删除/回收站时回退到主页，避免把悬空的 Page 目标写进标签与导航历史
+        let target = match target {
+            TabTarget::Page(pid) if self.pages.iter().any(|p| p.id == pid) => {
+                self.load_page_view(&pid);
+                TabTarget::Page(pid)
+            }
+            TabTarget::Page(_) => {
+                self.active_page_id = None;
+                self.title_edit = TextEdit::new("");
+                self.active_blocks.clear();
+                self.block_edits.clear();
+                self.image_path_edits.clear();
+                self.table_cell_edits.clear();
+                self.focused_block_id = None;
+                self.active_backlinks.clear();
+                self.nav_view = NavView::Home;
+                TabTarget::Home
             }
             TabTarget::Home => {
                 self.nav_view = NavView::Home;
+                TabTarget::Home
             }
             TabTarget::AiHome => {
                 self.nav_view = NavView::AiHome;
+                TabTarget::AiHome
             }
-        }
+        };
         self.sync_active_tab_target(target, record_history);
     }
 
@@ -331,13 +378,27 @@ impl AppState {
         if let Some(TabTarget::Page(pid)) = &closing_target
             && self.ephemeral_blank_page_id.as_ref() == Some(pid)
         {
+            let was_active = self.active_tab_id.as_ref() == Some(tab_id);
+            let closing_pos = self.tabs.iter().position(|t| &t.id == tab_id).unwrap_or(0);
             self.cleanup_ephemeral_blank_page(None);
-            if let Some(aid) = self.active_tab_id.clone()
-                && let Some(t) = self.tabs.iter().find(|x| x.id == aid).cloned()
-            {
-                self.apply_tab_target(t.target, false);
+            // cleanup 仅会在空白页仍未被编辑时移除标签；若页面已转正则继续走普通关闭流程
+            if !self.tabs.iter().any(|t| &t.id == tab_id) {
+                if was_active {
+                    let next = self
+                        .active_tab_id
+                        .clone()
+                        .and_then(|aid| self.tabs.iter().find(|t| t.id == aid).cloned())
+                        .or_else(|| {
+                            let idx = closing_pos.min(self.tabs.len().saturating_sub(1));
+                            self.tabs.get(idx).cloned()
+                        });
+                    if let Some(tab) = next {
+                        self.active_tab_id = Some(tab.id);
+                        self.apply_tab_target(tab.target, false);
+                    }
+                }
+                return;
             }
-            return;
         }
         let Some(pos) = self.tabs.iter().position(|t| &t.id == tab_id) else {
             return;
@@ -454,4 +515,87 @@ impl AppState {
         });
     }
 
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_cleanup_does_not_clear_first_page_title() {
+        let mut st = AppState::new_in_memory();
+        let first_id = st.pages[0].id.clone();
+        st.select_page(&first_id);
+        st.title_edit = TextEdit::new("必须保留的标题");
+        st.flush_edits_to_store();
+        let orig_tabs = st.tabs.len();
+
+        st.create_new_page(None);
+        let blank = st.active_page_id.clone().unwrap();
+        assert_eq!(st.ephemeral_blank_page_id.as_ref(), Some(&blank));
+        assert_eq!(st.tabs.len(), orig_tabs + 1);
+
+        // 打开空白新建页后按 Ctrl+T / 点 + 触发 open_in_new_tab(Home)
+        st.open_in_new_tab(TabTarget::Home);
+        st.flush_edits_to_store();
+        assert_eq!(
+            st.store.get_page(&first_id).unwrap().title,
+            "必须保留的标题"
+        );
+        assert!(st.pages.iter().any(|p| p.id == first_id));
+        assert!(!st.pages.iter().any(|p| p.id == blank));
+        assert!(
+            st.tabs
+                .iter()
+                .any(|t| t.target == TabTarget::Page(first_id.clone()))
+        );
+        assert_eq!(st.tabs.len(), orig_tabs + 1);
+    }
+
+    #[test]
+    fn sidebar_open_after_blank_keeps_original_tab_page() {
+        let mut st = AppState::new_in_memory();
+        let first_id = st.pages[0].id.clone();
+        st.select_page(&first_id);
+        st.title_edit = TextEdit::new("第一页标题");
+        st.flush_edits_to_store();
+        let orig_tabs = st.tabs.len();
+
+        st.create_new_page(None);
+        let blank = st.active_page_id.clone().unwrap();
+        assert_eq!(st.tabs.len(), orig_tabs + 1);
+
+        st.open_page_from_sidebar(&first_id);
+        assert!(!st.pages.iter().any(|p| p.id == blank));
+        assert_eq!(st.active_page_id.as_ref(), Some(&first_id));
+        assert_eq!(st.title_edit.text, "第一页标题");
+        assert_eq!(st.tabs.len(), orig_tabs);
+        let active_tab = st
+            .tabs
+            .iter()
+            .find(|t| Some(&t.id) == st.active_tab_id.as_ref())
+            .unwrap();
+        assert_eq!(active_tab.target, TabTarget::Page(first_id));
+    }
+
+    #[test]
+    fn blank_detection_is_conservative_on_read_failure() {
+        assert!(stored_blocks_are_blank(&[]));
+        let busy: runotion_core::CoreResult<Vec<Block>> =
+            Err(runotion_core::CoreError::Conflict("busy".into()));
+        assert!(!stored_blocks_are_blank_result(busy));
+        let non_empty = vec![Block {
+            id: Id::new(),
+            page_id: Id::new(),
+            parent_block_id: None,
+            kind: BlockKind::Paragraph,
+            content: runotion_core::RichText::from_plain("有内容"),
+            position: "a".into(),
+            created_at: 0,
+            updated_at: 0,
+            hlc: String::new(),
+        }];
+        assert!(!stored_blocks_are_blank_result(Ok(non_empty)));
+    }
 }
