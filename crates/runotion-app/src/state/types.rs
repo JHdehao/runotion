@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 pub const PREF_SYNC_CONFIG: &str = "sync.config";
 pub const PREF_LOCALE: &str = "ui.locale";
+pub const PREF_THEME_MODE: &str = "ui.theme_mode";
 pub const PREF_AUTO_SYNC: &str = "sync.auto_enabled";
 pub const PREF_RECENT_PAGES: &str = "ui.recent_pages";
 pub const PREF_SIDEBAR_PREFS: &str = "ui.sidebar_prefs";
@@ -72,6 +73,7 @@ pub enum SettingsTab {
     Sidebar,
     Ai,
     Sync,
+    Trash,
 }
 
 /// 顶部多开标签页目标（页面 / 个人主页 / 全屏 AI）

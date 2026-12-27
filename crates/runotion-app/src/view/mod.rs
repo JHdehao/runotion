@@ -49,8 +49,7 @@ pub fn resize_divider(
 
 pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let system_dark = cx.system_dark();
-    let dark = s.theme_mode.resolve_dark(system_dark);
-    let t = NotionTheme::resolve(dark);
+    let t = NotionTheme::resolve_mode(s.theme_mode, system_dark);
     let m = LayoutMetrics::from_cx(cx);
 
     // 主工作区内容（页面 / 主页 / 全屏 AI Home）
@@ -611,7 +610,9 @@ fn mobile_shell(
     let ai_active = !s.palette_open && s.nav_view == NavView::AiHome;
 
     // 现代 iOS 26 悬浮玻璃主导航胶囊（选中项自动展开药丸底+文字，未选中项仅留精致矢量图标）
-    let dock_bg = if t.dark {
+    let dock_bg = if t.glass {
+        t.surface
+    } else if t.dark {
         t.surface.alpha(0.92)
     } else {
         t.surface.alpha(0.96)

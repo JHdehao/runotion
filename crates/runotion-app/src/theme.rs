@@ -13,6 +13,8 @@ pub enum ThemeMode {
     #[default]
     Light,
     Dark,
+    /// OLED 纯黑 + 液态玻璃层次的极致黑夜主题
+    GlassMidnight,
     System,
 }
 
@@ -20,8 +22,27 @@ impl ThemeMode {
     pub fn resolve_dark(self, system_dark: bool) -> bool {
         match self {
             Self::Light => false,
-            Self::Dark => true,
+            Self::Dark | Self::GlassMidnight => true,
             Self::System => system_dark,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::GlassMidnight => "glass_midnight",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            "glass_midnight" => Some(Self::GlassMidnight),
+            "system" => Some(Self::System),
+            _ => None,
         }
     }
 
@@ -55,6 +76,7 @@ pub mod radius {
 #[derive(Clone, Copy, Debug)]
 pub struct NotionTheme {
     pub dark: bool,
+    pub glass: bool,
     // 画布与层级表面
     pub canvas: Color,
     pub sidebar: Color,
@@ -105,11 +127,21 @@ impl NotionTheme {
         if dark { Self::dark() } else { Self::light() }
     }
 
+    pub fn resolve_mode(mode: ThemeMode, system_dark: bool) -> Self {
+        match mode {
+            ThemeMode::Light => Self::light(),
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::GlassMidnight => Self::glass_midnight(),
+            ThemeMode::System => Self::resolve(system_dark),
+        }
+    }
+
     /// Notion 经典纸白主题
     pub fn light() -> Self {
         let ink = c("#37352F");
         Self {
             dark: false,
+            glass: false,
             canvas: c("#FFFFFF"),
             sidebar: c("#F7F7F5"),
             surface: c("#FFFFFF"),
@@ -151,6 +183,7 @@ impl NotionTheme {
         let white = c("#FFFFFF");
         Self {
             dark: true,
+            glass: false,
             canvas: c("#191919"),
             sidebar: c("#202020"),
             surface: c("#252525"),
@@ -184,6 +217,48 @@ impl NotionTheme {
             backdrop: c("#000000").alpha(0.58),
             cover_warm_a: c("#242527"),
             cover_warm_b: c("#1F2429"),
+        }
+    }
+
+    /// 玻璃感极致黑夜主题：OLED 纯黑画布 + 半透明液态深墨玻璃层 + 冰白微光描边
+    pub fn glass_midnight() -> Self {
+        let white = c("#FFFFFF");
+        Self {
+            dark: true,
+            glass: true,
+            canvas: c("#000000"),
+            sidebar: c("#07090E"),
+            surface: c("#141821").alpha(0.80),
+            surface_subtle: c("#1D2330").alpha(0.62),
+            hover: white.alpha(0.08),
+            active: white.alpha(0.14),
+            selection_bg: c("#4C9AFF").alpha(0.30),
+            ink: c("#F5F7FA"),
+            ink_secondary: white.alpha(0.70),
+            ink_muted: white.alpha(0.48),
+            ink_placeholder: white.alpha(0.30),
+            ink_inverse: c("#FFFFFF"),
+            border: white.alpha(0.12),
+            border_strong: white.alpha(0.22),
+            divider: white.alpha(0.10),
+            blue: c("#4C9AFF"),
+            blue_hover: c("#74B2FF"),
+            blue_soft: c("#4C9AFF").alpha(0.18),
+            danger: c("#FF6B6B"),
+            danger_soft: c("#FF6B6B").alpha(0.16),
+            star_gold: c("#FACC15"),
+            ai_accent: c("#F2F5FA"),
+            ai_accent_hover: c("#FFFFFF"),
+            ai_on_accent: c("#05070B"),
+            ai_soft: white.alpha(0.075),
+            ai_border: white.alpha(0.20),
+            ai_diff_bg: c("#0D1017").alpha(0.90),
+            ai_badge_bg: c("#1B212E").alpha(0.78),
+            code_bg: c("#0E1117").alpha(0.90),
+            quote_bar: white.alpha(0.72),
+            backdrop: c("#000000").alpha(0.72),
+            cover_warm_a: c("#0F131C"),
+            cover_warm_b: c("#131A26"),
         }
     }
 

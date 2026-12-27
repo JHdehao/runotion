@@ -1,6 +1,6 @@
 //! Phase 4：模板实例化、Markdown/CSV 导入、多端增量同步与本地 JSON 备份
 
-use super::{AppState, PREF_AUTO_SYNC, PREF_LOCALE, PREF_SYNC_CONFIG};
+use super::{AppState, PREF_AUTO_SYNC, PREF_LOCALE, PREF_SYNC_CONFIG, PREF_THEME_MODE};
 use crate::i18n::Locale;
 use rune::TextEdit;
 use runotion_core::{
@@ -228,6 +228,11 @@ impl AppState {
     pub fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
         let _ = self.store.set_pref(PREF_LOCALE, locale.code());
+    }
+
+    pub fn set_theme_mode(&mut self, mode: crate::theme::ThemeMode) {
+        self.theme_mode = mode;
+        let _ = self.store.set_pref(PREF_THEME_MODE, mode.code());
     }
 
     pub fn toggle_auto_sync(&mut self) {

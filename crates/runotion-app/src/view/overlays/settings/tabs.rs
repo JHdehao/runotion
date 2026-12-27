@@ -16,37 +16,48 @@ pub(super) fn settings_general_body(s: &AppState, t: &NotionTheme, _system_dark:
         .w_full()
         .gap(16.0)
         .child(
-            row()
+            col()
                 .w_full()
                 .gap(8.0)
-                .center_y()
                 .child(
-                    text(s.locale.t("外观", "Appearance"))
+                    text(s.locale.t("外观与主题", "Appearance"))
                         .font(ui_ty::BTN)
-                        .color(t.ink)
-                        .grow(1.0),
+                        .color(t.ink),
                 )
-                .child(seg_pill(
-                    "st-theme-light",
-                    s.locale.t("浅色", "Light"),
-                    s.theme_mode == ThemeMode::Light,
-                    t,
-                    |st| st.theme_mode = ThemeMode::Light,
-                ))
-                .child(seg_pill(
-                    "st-theme-dark",
-                    s.locale.t("深炭", "Dark"),
-                    s.theme_mode == ThemeMode::Dark,
-                    t,
-                    |st| st.theme_mode = ThemeMode::Dark,
-                ))
-                .child(seg_pill(
-                    "st-theme-sys",
-                    s.locale.t("系统", "System"),
-                    s.theme_mode == ThemeMode::System,
-                    t,
-                    |st| st.theme_mode = ThemeMode::System,
-                )),
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(seg_pill(
+                            "st-theme-light",
+                            s.locale.t("浅色", "Light"),
+                            s.theme_mode == ThemeMode::Light,
+                            t,
+                            |st| st.set_theme_mode(ThemeMode::Light),
+                        ))
+                        .child(seg_pill(
+                            "st-theme-dark",
+                            s.locale.t("深炭", "Dark"),
+                            s.theme_mode == ThemeMode::Dark,
+                            t,
+                            |st| st.set_theme_mode(ThemeMode::Dark),
+                        ))
+                        .child(seg_pill(
+                            "st-theme-glass",
+                            s.locale.t("极夜玻璃", "Glass Night"),
+                            s.theme_mode == ThemeMode::GlassMidnight,
+                            t,
+                            |st| st.set_theme_mode(ThemeMode::GlassMidnight),
+                        ))
+                        .child(seg_pill(
+                            "st-theme-sys",
+                            s.locale.t("系统", "System"),
+                            s.theme_mode == ThemeMode::System,
+                            t,
+                            |st| st.set_theme_mode(ThemeMode::System),
+                        )),
+                ),
         )
         .child(el().w_full().h(1.0).fill(t.divider))
         .child(
@@ -478,5 +489,133 @@ pub(super) fn settings_sync_body(s: &AppState, t: &NotionTheme) -> El {
         .child(sync_sec)
         .child(el().w_full().h(1.0).fill(t.divider))
         .child(import_sec)
+}
+
+pub(super) fn settings_trash_body(s: &AppState, t: &NotionTheme) -> El {
+    let mut list = col().w_full().gap(6.0);
+    if s.trash.is_empty() {
+        list = list.child(
+            el().w_full().py(32.0).center().child(
+                text(s.locale.t("回收站为空", "Trash is empty"))
+                    .font(ui_ty::CAPTION)
+                    .color(t.ink_muted),
+            ),
+        );
+    } else {
+        for p in &s.trash {
+            let pid_r = p.id.clone();
+            let pid_d = p.id.clone();
+            let pid_c = p.id.clone();
+            let confirming = s.trash_confirm_id.as_ref() == Some(&p.id);
+            list = list.child(
+                row()
+                    .key(format!("st-tr-{}", p.id))
+                    .w_full()
+                    .min_h(40.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(t.surface_subtle)
+                    .hover(t.hover)
+                    .child(
+                        text(if p.title.is_empty() {
+                            s.locale.t("无标题", "Untitled")
+                        } else {
+                            p.title.as_str()
+                        })
+                        .font(ui_ty::SIDEBAR_ITEM)
+                        .color(t.ink)
+                        .truncate()
+                        .grow(1.0),
+                    )
+                    .child(
+                        el().key(format!("st-tr-res-{}", p.id))
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .fill(t.surface)
+                            .border(1.0, t.border)
+                            .hover(t.active)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| st.restore_page(&pid_r))
+                            .child(
+                                text(s.locale.t("恢复", "Restore"))
+                                    .font(ui_ty::MICRO)
+                                    .color(t.ink),
+                            ),
+                    )
+                    .child(if confirming {
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                el().key(format!("st-tr-cancel-{}", p.id))
+                                    .px(8.0)
+                                    .py(4.0)
+                                    .radius(radius::SM)
+                                    .fill(t.surface)
+                                    .hover(t.active)
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(|st: &mut AppState| st.trash_confirm_id = None)
+                                    .child(
+                                        text(s.locale.t("取消", "Cancel"))
+                                            .font(ui_ty::MICRO)
+                                            .color(t.ink),
+                                    ),
+                            )
+                            .child(
+                                el().key(format!("st-tr-confirm-{}", p.id))
+                                    .px(8.0)
+                                    .py(4.0)
+                                    .radius(radius::SM)
+                                    .fill(t.danger)
+                                    .hover(t.danger_soft)
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.trash_confirm_id = None;
+                                        st.purge_page(&pid_d);
+                                    })
+                                    .child(
+                                        text(s.locale.t("确认删除", "Confirm Delete"))
+                                            .font(ui_ty::MICRO)
+                                            .color(t.ink_inverse),
+                                    ),
+                            )
+                    } else {
+                        el().key(format!("st-tr-del-{}", p.id))
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .fill(t.danger_soft)
+                            .hover(t.hover)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| {
+                                st.trash_confirm_id = Some(pid_c.clone());
+                            })
+                            .child(
+                                text(s.locale.t("永久删", "Delete Forever"))
+                                    .font(ui_ty::MICRO)
+                                    .color(t.danger),
+                            )
+                    }),
+            );
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(s.locale.t(
+                "已移入回收站的页面可随时恢复；永久删除不可撤销。",
+                "Restore trashed pages anytime; deleting forever cannot be undone.",
+            ))
+            .font(ui_ty::MICRO)
+            .color(t.ink_muted)
+            .wrap(),
+        )
+        .child(list)
 }
 

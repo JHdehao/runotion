@@ -181,7 +181,7 @@ pub fn home_view(s: &AppState, t: &NotionTheme, m: &LayoutMetrics, system_dark: 
 
 
 /// Notion iOS 原生一级工作区首页（全屏目录流：顶栏工作区 + 最近双列卡片 + 收藏 + 可展开私人空间树 + 自定义板块）
-fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) -> El {
+fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, _system_dark: bool) -> El {
     let header = row()
         .key("mob-home-header")
         .w_full()
@@ -202,33 +202,6 @@ fn mobile_workspace_home_view(s: &AppState, t: &NotionTheme, system_dark: bool) 
                 .color(t.ink)
                 .truncate()
                 .grow(1.0),
-        )
-        .child(
-            el().key("mob-home-theme")
-                .size(38.0, 38.0)
-                .radius(radius::SM)
-                .center()
-                .hover(t.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut AppState| st.theme_mode = st.theme_mode.toggle(system_dark))
-                .child(ic(
-                    icons::theme_icon(s.theme_mode.resolve_dark(system_dark)),
-                    sz::MOB_NAV,
-                    t.ink_muted,
-                )),
-        )
-        .child(
-            el().key("mob-home-trash")
-                .size(38.0, 38.0)
-                .radius(radius::SM)
-                .center()
-                .hover(t.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(|st: &mut AppState| {
-                    st.trash_open = !st.trash_open;
-                    st.trash_confirm_id = None;
-                })
-                .child(ic(&icons::TRASH, sz::MOB_NAV, t.ink_muted)),
         )
         .child(
             el().key("mob-home-settings")

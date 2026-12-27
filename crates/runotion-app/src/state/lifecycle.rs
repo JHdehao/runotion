@@ -149,6 +149,9 @@ impl AppState {
         .filter(|id| pages.iter().any(|p| &p.id == id))
         .take(MAX_RECENT_PAGES_CAP)
         .collect();
+        let theme_mode = load_pref(&store, super::PREF_THEME_MODE, &mut load_errors, |raw| {
+            ThemeMode::from_code(raw)
+        });
         let first_id = pages.first().map(|p| p.id.clone());
 
         let mut st = Self {
@@ -182,7 +185,7 @@ impl AppState {
             hovered_sidebar_row: None,
             hovered_private_header: false,
             hovered_ai_thread_id: None,
-            theme_mode: ThemeMode::Light,
+            theme_mode,
             sidebar_open: true,
             mobile_drawer_open: false,
             sidebar_width: sidebar_prefs.width.clamp(180.0, 380.0),

@@ -9,7 +9,10 @@ use crate::theme::{NotionTheme, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text, text_input};
-use tabs::{settings_ai_body, settings_general_body, settings_sidebar_body, settings_sync_body};
+use tabs::{
+    settings_ai_body, settings_general_body, settings_sidebar_body, settings_sync_body,
+    settings_trash_body,
+};
 
 /// 侧边栏偏好设置共享主体（自定义侧边栏弹窗与设置中心「侧边栏」分栏共用同一套行与 widget key）
 pub(super) fn sidebar_prefs_body(s: &AppState, t: &NotionTheme) -> El {
@@ -369,6 +372,7 @@ pub fn settings_hub_overlay(
         SettingsTab::Sidebar => settings_sidebar_body(s, t),
         SettingsTab::Ai => settings_ai_body(s, t),
         SettingsTab::Sync => settings_sync_body(s, t),
+        SettingsTab::Trash => settings_trash_body(s, t),
     };
 
     let scroll_content = col()
@@ -385,6 +389,11 @@ pub fn settings_hub_overlay(
         })
         .child(content);
 
+    let trash_tab_label = if s.trash.is_empty() {
+        s.locale.t("回收站", "Trash").to_string()
+    } else {
+        format!("{} ({})", s.locale.t("回收站", "Trash"), s.trash.len())
+    };
     let body = if is_mob {
         col()
             .w_full()
@@ -406,7 +415,7 @@ pub fn settings_hub_overlay(
                     .child(tab_btn(
                         "st-tab-sidebar",
                         SettingsTab::Sidebar,
-                        s.locale.t("侧边栏", "Sidebar"),
+                        s.locale.t("侧栏", "Sidebar"),
                     ))
                     .child(tab_btn(
                         "st-tab-ai",
@@ -417,6 +426,11 @@ pub fn settings_hub_overlay(
                         "st-tab-sync",
                         SettingsTab::Sync,
                         s.locale.t("同步", "Sync"),
+                    ))
+                    .child(tab_btn(
+                        "st-tab-trash",
+                        SettingsTab::Trash,
+                        &trash_tab_label,
                     )),
             )
             .child(scroll_content)
@@ -438,7 +452,7 @@ pub fn settings_hub_overlay(
                     .child(tab_btn(
                         "st-tab-general",
                         SettingsTab::General,
-                        s.locale.t("常规与语言", "General"),
+                        s.locale.t("常规与主题", "General"),
                     ))
                     .child(tab_btn(
                         "st-tab-sidebar",
@@ -454,6 +468,11 @@ pub fn settings_hub_overlay(
                         "st-tab-sync",
                         SettingsTab::Sync,
                         s.locale.t("同步与备份", "Sync & Backup"),
+                    ))
+                    .child(tab_btn(
+                        "st-tab-trash",
+                        SettingsTab::Trash,
+                        &trash_tab_label,
                     )),
             )
             .child(scroll_content)
