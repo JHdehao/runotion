@@ -9,6 +9,7 @@ use rune::{Cursor, El, col, el, row, text};
 use runotion_core::{ComputedRow, DatabaseQueryResult, DbProperty, Id, PropertyType, PropertyValue};
 
 pub(super) fn render_table_view(
+    s: &AppState,
     db_id: &Id,
     qr: &DatabaseQueryResult,
     locale: Locale,
@@ -48,6 +49,21 @@ pub(super) fn render_table_view(
         } else {
             el().child(text(prop.prop_type.icon()).font(ui_ty::MICRO).color(t.ink_muted))
         };
+        let pid_sort = prop.id.clone();
+        let sort_indicator = if s.db_sort_prop_id.as_ref() == Some(&prop.id) {
+            match s.db_sort_asc {
+                Some(true) => " ↑",
+                Some(false) => " ↓",
+                None => "",
+            }
+        } else {
+            ""
+        };
+        let col_label = if sort_indicator.is_empty() {
+            prop.name.clone()
+        } else {
+            format!("{}{sort_indicator}", prop.name)
+        };
         let mut cell = row()
             .grow(if c_idx == 0 { 2.0 } else { 1.1 })
             .shrink()
@@ -62,12 +78,23 @@ pub(super) fn render_table_view(
             )
             .child(type_badge)
             .child(
-                text(prop.name.as_str())
-                    .font(ui_ty::CAPTION)
-                    .color(t.ink_secondary)
-                    .truncate()
+                el().key(format!("db-col-sort-{}", prop.id))
                     .grow(1.0)
-                    .shrink(),
+                    .shrink()
+                    .min_w(0.0)
+                    .cursor(Cursor::Pointer)
+                    .help(locale.t("点击按此列排序", "Click to sort by this column"))
+                    .on_press(move |st: &mut AppState| st.toggle_db_sort_by_property(&pid_sort))
+                    .child(
+                        text(col_label)
+                            .font(ui_ty::CAPTION)
+                            .color(if sort_indicator.is_empty() {
+                                t.ink_secondary
+                            } else {
+                                t.blue
+                            })
+                            .truncate(),
+                    ),
             );
 
         if prop.ai_autofill.is_some() {

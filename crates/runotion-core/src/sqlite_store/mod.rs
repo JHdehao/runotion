@@ -1,6 +1,8 @@
 //! `SqliteStore` 对 `Store` Trait 的完整实现
 
+mod database_ops;
 mod fts_search;
+mod seed_welcome;
 mod sync_apply;
 
 use fts_search::{
@@ -12,10 +14,7 @@ use sync_apply::{
     apply_remote_row_value,
 };
 
-use crate::database::{
-    AiAutofillConfig, DatabaseQueryResult, DbProperty, DbRow, DbView, DbViewConfig, DbViewType,
-    PropertyConfig, PropertyType, PropertyValue, SelectOption, execute_database_query,
-};
+use crate::database::{DatabaseQueryResult, DbProperty, DbRow, DbView, DbViewConfig, PropertyValue};
 use crate::editor_ops::make_block_after;
 use crate::error::{CoreError, CoreResult};
 use crate::id::{Id, now_ms, position};
@@ -25,10 +24,9 @@ use crate::model::{
 };
 use crate::repo::{CreatePageInput, SqliteStore, Store, UpdatePagePatch};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::collections::HashMap;
 use std::sync::MutexGuard;
 
-const PAGE_SELECT: &str = "SELECT id, parent_id, kind, title, icon, cover_json, style_json, \
+pub(super) const PAGE_SELECT: &str = "SELECT id, parent_id, kind, title, icon, cover_json, style_json, \
      position, is_favorite, trashed_at, created_at, updated_at, hlc FROM pages";
 const BLOCK_SELECT: &str = "SELECT id, page_id, parent_block_id, kind_json, content_json, \
      position, created_at, updated_at, hlc FROM blocks";
@@ -173,7 +171,7 @@ pub(super) fn list_blocks_conn(conn: &Connection, page_id: &Id) -> CoreResult<Ve
     Ok(out)
 }
 
-fn query_pages_with_param(
+pub(super) fn query_pages_with_param(
     conn: &Connection,
     sql: &str,
     param: Option<&str>,
@@ -208,7 +206,7 @@ pub(super) fn page_trashed(conn: &Connection, page_id: &Id) -> CoreResult<Option
     Ok(trashed_at.map(|value| value.is_some()))
 }
 
-fn insert_sync_op(
+pub(super) fn insert_sync_op(
     conn: &Connection,
     entity_type: &str,
     entity_id: &Id,
@@ -327,7 +325,7 @@ fn descendant_block_ids(conn: &Connection, root: &Id) -> CoreResult<Vec<Id>> {
 }
 
 impl SqliteStore {
-    fn lock_conn(&self) -> CoreResult<MutexGuard<'_, Connection>> {
+    pub(super) fn lock_conn(&self) -> CoreResult<MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| CoreError::Conflict("connection lock poisoned".to_string()))
@@ -378,24 +376,6 @@ impl SqliteStore {
             created_at,
         }))
     }
-}
-
-fn append_seed_block(
-    store: &SqliteStore,
-    page_id: &Id,
-    last: &mut Option<Id>,
-    kind: BlockKind,
-    text: &str,
-) -> CoreResult<()> {
-    let block = store.create_block(
-        page_id,
-        None,
-        last.as_ref(),
-        kind,
-        RichText::from_plain(text),
-    )?;
-    *last = Some(block.id);
-    Ok(())
 }
 
 impl Store for SqliteStore {
@@ -930,231 +910,7 @@ impl Store for SqliteStore {
     }
 
     fn seed_welcome_if_empty(&self) -> CoreResult<Vec<Page>> {
-        let has_pages = {
-            let conn = self.lock_conn()?;
-            let existing: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM pages WHERE trashed_at IS NULL LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            existing.is_some()
-        };
-        if has_pages {
-            return self.list_all_active_pages();
-        }
-
-        // 1. 欢迎页
-        let welcome = self.create_page(CreatePageInput {
-            parent_id: None,
-            kind: PageKind::Page,
-            title: "欢迎使用 Runotion".to_string(),
-            icon: Some("👋".to_string()),
-            cover: None,
-            style: PageStyle::default(),
-            after_id: None,
-        })?;
-        let mut last = None;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Heading { level: 1 },
-            "欢迎使用 Runotion",
-        )?;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Callout {
-                icon: "✨".to_string(),
-                color: "blue".to_string(),
-            },
-            "Runotion 是本地优先、AI 原生、可离线使用的 Notion 风格工作空间。所有数据保存在本机 SQLite，并支持多端增量同步。",
-        )?;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Paragraph,
-            "从这里开始，试试用 Markdown 快捷输入创建内容：按 Tab 缩进列表，按 Enter 拆分新块，按 Ctrl/Cmd + K 搜索全文。",
-        )?;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Todo { checked: true },
-            "浏览这篇欢迎页，熟悉各种块类型",
-        )?;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Todo { checked: false },
-            "写下今天最重要的一件事",
-        )?;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Quote,
-            "把注意力留给真正重要的事情。",
-        )?;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Code {
-                language: "rust".to_string(),
-            },
-            "let store = SqliteStore::open_in_memory(\"my-device\")?;",
-        )?;
-        append_seed_block(
-            self,
-            &welcome.id,
-            &mut last,
-            BlockKind::Paragraph,
-            "点击右上角 ★ 收藏重要页面，所有内容都会自动保存。",
-        )?;
-        self.update_page(
-            &welcome.id,
-            UpdatePagePatch {
-                is_favorite: Some(true),
-                ..Default::default()
-            },
-        )?;
-
-        // 2. 个人工作台与目标
-        let workspace = self.create_page(CreatePageInput {
-            parent_id: None,
-            kind: PageKind::Page,
-            title: "个人工作台与目标".to_string(),
-            icon: Some("🎯".to_string()),
-            cover: None,
-            style: PageStyle::default(),
-            after_id: None,
-        })?;
-        let mut last = None;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::Heading { level: 1 },
-            "个人工作台与目标",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::Paragraph,
-            "用一个页面收拢近期目标与每周重点，保持专注与节奏。",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::Heading { level: 2 },
-            "本周重点",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::BulletedList,
-            "完成最重要的一件长期任务",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::BulletedList,
-            "每天留出两小时深度工作",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::BulletedList,
-            "周末复盘并更新下周计划",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::Heading { level: 2 },
-            "待办",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::Todo { checked: false },
-            "整理收件箱里的零散想法",
-        )?;
-        append_seed_block(
-            self,
-            &workspace.id,
-            &mut last,
-            BlockKind::Todo { checked: false },
-            "为下周安排一次复盘",
-        )?;
-
-        // 3. 阅读与灵感笔记
-        let reading = self.create_page(CreatePageInput {
-            parent_id: None,
-            kind: PageKind::Page,
-            title: "阅读与灵感笔记".to_string(),
-            icon: Some("📚".to_string()),
-            cover: None,
-            style: PageStyle::default(),
-            after_id: None,
-        })?;
-        let mut last = None;
-        append_seed_block(
-            self,
-            &reading.id,
-            &mut last,
-            BlockKind::Heading { level: 1 },
-            "阅读与灵感笔记",
-        )?;
-        append_seed_block(
-            self,
-            &reading.id,
-            &mut last,
-            BlockKind::Quote,
-            "读得慢一点，想得深一点。",
-        )?;
-        append_seed_block(
-            self,
-            &reading.id,
-            &mut last,
-            BlockKind::Paragraph,
-            "把书中的金句、文章里的观点与忽然闪现的灵感统一记在这里，定期整理成自己的知识体系。",
-        )?;
-        append_seed_block(
-            self,
-            &reading.id,
-            &mut last,
-            BlockKind::Heading { level: 2 },
-            "灵感收集",
-        )?;
-        append_seed_block(
-            self,
-            &reading.id,
-            &mut last,
-            BlockKind::BulletedList,
-            "今天读到的一句话：专注是一种选择。",
-        )?;
-        append_seed_block(
-            self,
-            &reading.id,
-            &mut last,
-            BlockKind::BulletedList,
-            "可以尝试用 Runotion 写周记与读书笔记。",
-        )?;
-
-        self.list_all_active_pages()
+        self.seed_welcome_if_empty_impl()
     }
 
     fn upsert_ai_thread(&self, thread: &AiThread) -> CoreResult<AiThread> {
@@ -1429,396 +1185,31 @@ impl Store for SqliteStore {
         title: String,
         icon: Option<String>,
     ) -> CoreResult<Page> {
-        let db = self.create_page(CreatePageInput {
-            parent_id,
-            kind: PageKind::Database,
-            title,
-            icon: icon.or_else(|| Some("🗂️".to_string())),
-            cover: None,
-            style: PageStyle {
-                full_width: true,
-                ..Default::default()
-            },
-            after_id: None,
-        })?;
-
-        let ts = now_ms();
-        let p_title = self.upsert_db_property(&DbProperty {
-            id: Id::new(),
-            database_id: db.id.clone(),
-            name: "名称".to_string(),
-            prop_type: PropertyType::Title,
-            config: PropertyConfig::default(),
-            ai_autofill: None,
-            position: "a0".to_string(),
-            updated_at: ts,
-            hlc: self.next_hlc()?,
-        })?;
-        let p_status = self.upsert_db_property(&DbProperty {
-            id: Id::new(),
-            database_id: db.id.clone(),
-            name: "状态".to_string(),
-            prop_type: PropertyType::Status,
-            config: PropertyConfig {
-                options: vec![
-                    SelectOption::new("未开始", "gray"),
-                    SelectOption::new("进行中", "blue"),
-                    SelectOption::new("已完成", "green"),
-                ],
-                ..Default::default()
-            },
-            ai_autofill: None,
-            position: "a1".to_string(),
-            updated_at: ts,
-            hlc: self.next_hlc()?,
-        })?;
-        let p_priority = self.upsert_db_property(&DbProperty {
-            id: Id::new(),
-            database_id: db.id.clone(),
-            name: "优先级".to_string(),
-            prop_type: PropertyType::Select,
-            config: PropertyConfig {
-                options: vec![
-                    SelectOption::new("P0 高", "red"),
-                    SelectOption::new("P1 中", "yellow"),
-                    SelectOption::new("P2 低", "blue"),
-                ],
-                ..Default::default()
-            },
-            ai_autofill: None,
-            position: "a2".to_string(),
-            updated_at: ts,
-            hlc: self.next_hlc()?,
-        })?;
-        let p_date = self.upsert_db_property(&DbProperty {
-            id: Id::new(),
-            database_id: db.id.clone(),
-            name: "截止日期".to_string(),
-            prop_type: PropertyType::Date,
-            config: PropertyConfig::default(),
-            ai_autofill: None,
-            position: "a3".to_string(),
-            updated_at: ts,
-            hlc: self.next_hlc()?,
-        })?;
-        let p_ai = self.upsert_db_property(&DbProperty {
-            id: Id::new(),
-            database_id: db.id.clone(),
-            name: "AI 摘要".to_string(),
-            prop_type: PropertyType::Text,
-            config: PropertyConfig::default(),
-            ai_autofill: Some(AiAutofillConfig {
-                prompt: "用一句话总结该条目的核心目标与下一步行动".to_string(),
-                auto_on_new_row: false,
-            }),
-            position: "a4".to_string(),
-            updated_at: ts,
-            hlc: self.next_hlc()?,
-        })?;
-
-        // 预置 5 视图（Table / Board / Calendar / List / Gallery）
-        let views = [
-            (
-                "全部表格",
-                DbViewType::Table,
-                DbViewConfig::default(),
-                "a0",
-            ),
-            (
-                "状态看板",
-                DbViewType::Board,
-                DbViewConfig {
-                    group_by_property_id: Some(p_status.id.clone()),
-                    ..Default::default()
-                },
-                "a1",
-            ),
-            (
-                "排期日历",
-                DbViewType::Calendar,
-                DbViewConfig {
-                    date_property_id: Some(p_date.id.clone()),
-                    ..Default::default()
-                },
-                "a2",
-            ),
-            (
-                "精简列表",
-                DbViewType::List,
-                DbViewConfig::default(),
-                "a3",
-            ),
-            (
-                "卡片画廊",
-                DbViewType::Gallery,
-                DbViewConfig::default(),
-                "a4",
-            ),
-        ];
-        for (name, vt, cfg, pos) in views {
-            self.upsert_db_view(&DbView {
-                id: Id::new(),
-                database_id: db.id.clone(),
-                name: name.to_string(),
-                view_type: vt,
-                config: cfg,
-                position: pos.to_string(),
-                updated_at: ts,
-                hlc: self.next_hlc()?,
-            })?;
-        }
-
-        // 写入 3 条示范行，开箱即见 Notion 质感
-        let _ = p_title;
-        let _ = self.create_db_row(
-            &db.id,
-            "搭建本地优先知识库".to_string(),
-            &[
-                (
-                    p_status.id.clone(),
-                    PropertyValue::Status {
-                        value: "已完成".into(),
-                    },
-                ),
-                (
-                    p_priority.id.clone(),
-                    PropertyValue::Select {
-                        value: "P0 高".into(),
-                    },
-                ),
-                (
-                    p_date.id.clone(),
-                    PropertyValue::Date {
-                        start: "2026-12-24".into(),
-                        end: None,
-                    },
-                ),
-                (
-                    p_ai.id.clone(),
-                    PropertyValue::Text {
-                        value: "完成 SQLite WAL/FTS5 存储与双主题逐块编辑器。".into(),
-                    },
-                ),
-            ],
-        )?;
-        let _ = self.create_db_row(
-            &db.id,
-            "打通多视图数据库与 AI 自动填充".to_string(),
-            &[
-                (
-                    p_status.id.clone(),
-                    PropertyValue::Status {
-                        value: "进行中".into(),
-                    },
-                ),
-                (
-                    p_priority.id.clone(),
-                    PropertyValue::Select {
-                        value: "P0 高".into(),
-                    },
-                ),
-                (
-                    p_date.id.clone(),
-                    PropertyValue::Date {
-                        start: "2026-12-26".into(),
-                        end: None,
-                    },
-                ),
-                (
-                    p_ai.id.clone(),
-                    PropertyValue::Text {
-                        value: "支持表格/看板/日历/列表/画廊与 Side Peek。".into(),
-                    },
-                ),
-            ],
-        )?;
-        let _ = self.create_db_row(
-            &db.id,
-            "配置 Tailscale 多端实时同步".to_string(),
-            &[
-                (
-                    p_status.id,
-                    PropertyValue::Status {
-                        value: "未开始".into(),
-                    },
-                ),
-                (
-                    p_priority.id,
-                    PropertyValue::Select {
-                        value: "P1 中".into(),
-                    },
-                ),
-                (
-                    p_date.id,
-                    PropertyValue::Date {
-                        start: "2026-12-28".into(),
-                        end: None,
-                    },
-                ),
-            ],
-        )?;
-
-        Ok(db)
+        self.create_default_database_impl(parent_id, title, icon)
     }
 
     fn list_db_properties(&self, database_id: &Id) -> CoreResult<Vec<DbProperty>> {
-        let conn = self.lock_conn()?;
-        list_db_properties_conn(&conn, database_id)
+        self.list_db_properties_impl(database_id)
     }
 
     fn upsert_db_property(&self, prop: &DbProperty) -> CoreResult<DbProperty> {
-        let conn = self.lock_conn()?;
-        let mut out = prop.clone();
-        out.updated_at = now_ms();
-        out.hlc = self.next_hlc()?;
-        let config_json = serde_json::to_string(&out.config)?;
-        let ai_json = match &out.ai_autofill {
-            Some(a) => Some(serde_json::to_string(a)?),
-            None => None,
-        };
-        let payload = serde_json::to_string(&out)?;
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO db_properties (id, database_id, name, prop_type, config_json, ai_autofill_json, position, updated_at, hlc) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-             ON CONFLICT(id) DO UPDATE SET \
-             name = excluded.name, prop_type = excluded.prop_type, config_json = excluded.config_json, \
-             ai_autofill_json = excluded.ai_autofill_json, position = excluded.position, \
-             updated_at = excluded.updated_at, hlc = excluded.hlc",
-            params![
-                out.id.as_str(),
-                out.database_id.as_str(),
-                out.name,
-                out.prop_type.as_str(),
-                config_json,
-                ai_json,
-                out.position,
-                out.updated_at,
-                out.hlc
-            ],
-        )?;
-        insert_sync_op(
-            &tx,
-            "db_property",
-            &out.id,
-            SyncOpKind::Upsert,
-            &payload,
-            &out.hlc,
-            out.updated_at,
-        )?;
-        tx.commit()?;
-        Ok(out)
+        self.upsert_db_property_impl(prop)
     }
 
     fn delete_db_property(&self, property_id: &Id) -> CoreResult<()> {
-        let conn = self.lock_conn()?;
-        let hlc = self.next_hlc()?;
-        let ts = now_ms();
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM db_properties WHERE id = ?1",
-            params![property_id.as_str()],
-        )?;
-        insert_sync_op(
-            &tx,
-            "db_property",
-            property_id,
-            SyncOpKind::Delete,
-            "{}",
-            &hlc,
-            ts,
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.delete_db_property_impl(property_id)
     }
 
     fn list_db_views(&self, database_id: &Id) -> CoreResult<Vec<DbView>> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, database_id, name, view_type, config_json, position, updated_at, hlc \
-             FROM db_views WHERE database_id = ?1 ORDER BY position ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![database_id.as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, String>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, db_id, name, vt, cfg_json, pos, updated_at, hlc) = row?;
-            let view_type = DbViewType::parse(&vt).unwrap_or(DbViewType::Table);
-            let config: DbViewConfig = serde_json::from_str(&cfg_json).unwrap_or_default();
-            out.push(DbView {
-                id: Id::from_raw(id),
-                database_id: Id::from_raw(db_id),
-                name,
-                view_type,
-                config,
-                position: pos,
-                updated_at,
-                hlc,
-            });
-        }
-        Ok(out)
+        self.list_db_views_impl(database_id)
     }
 
     fn upsert_db_view(&self, view: &DbView) -> CoreResult<DbView> {
-        let conn = self.lock_conn()?;
-        let mut out = view.clone();
-        out.updated_at = now_ms();
-        out.hlc = self.next_hlc()?;
-        let cfg_json = serde_json::to_string(&out.config)?;
-        let payload = serde_json::to_string(&out)?;
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO db_views (id, database_id, name, view_type, config_json, position, updated_at, hlc) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-             ON CONFLICT(id) DO UPDATE SET \
-             name = excluded.name, view_type = excluded.view_type, config_json = excluded.config_json, \
-             position = excluded.position, updated_at = excluded.updated_at, hlc = excluded.hlc",
-            params![
-                out.id.as_str(),
-                out.database_id.as_str(),
-                out.name,
-                out.view_type.as_str(),
-                cfg_json,
-                out.position,
-                out.updated_at,
-                out.hlc
-            ],
-        )?;
-        insert_sync_op(
-            &tx,
-            "db_view",
-            &out.id,
-            SyncOpKind::Upsert,
-            &payload,
-            &out.hlc,
-            out.updated_at,
-        )?;
-        tx.commit()?;
-        Ok(out)
+        self.upsert_db_view_impl(view)
     }
 
     fn delete_db_view(&self, view_id: &Id) -> CoreResult<()> {
-        let conn = self.lock_conn()?;
-        let hlc = self.next_hlc()?;
-        let ts = now_ms();
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM db_views WHERE id = ?1",
-            params![view_id.as_str()],
-        )?;
-        insert_sync_op(&tx, "db_view", view_id, SyncOpKind::Delete, "{}", &hlc, ts)?;
-        tx.commit()?;
-        Ok(())
+        self.delete_db_view_impl(view_id)
     }
 
     fn create_db_row(
@@ -1827,26 +1218,11 @@ impl Store for SqliteStore {
         title: String,
         initial_values: &[(Id, PropertyValue)],
     ) -> CoreResult<DbRow> {
-        let page = self.create_page(CreatePageInput {
-            parent_id: Some(database_id.clone()),
-            kind: PageKind::Row,
-            title,
-            icon: None,
-            cover: None,
-            style: PageStyle::default(),
-            after_id: None,
-        })?;
-        let mut values = HashMap::new();
-        for (prop_id, val) in initial_values {
-            self.set_row_value(&page.id, prop_id, val)?;
-            values.insert(prop_id.clone(), val.clone());
-        }
-        Ok(DbRow { page, values })
+        self.create_db_row_impl(database_id, title, initial_values)
     }
 
     fn list_db_rows(&self, database_id: &Id) -> CoreResult<Vec<DbRow>> {
-        let conn = self.lock_conn()?;
-        list_db_rows_conn(&conn, database_id)
+        self.list_db_rows_impl(database_id)
     }
 
     fn set_row_value(
@@ -1855,39 +1231,7 @@ impl Store for SqliteStore {
         property_id: &Id,
         value: &PropertyValue,
     ) -> CoreResult<()> {
-        let conn = self.lock_conn()?;
-        let ts = now_ms();
-        let hlc = self.next_hlc()?;
-        let value_json = serde_json::to_string(value)?;
-        let sync_payload = serde_json::json!({
-            "row_id": row_id,
-            "property_id": property_id,
-            "value": value,
-            "updated_at": ts,
-            "hlc": &hlc
-        })
-        .to_string();
-        let composite_id = Id::from_raw(format!("{}:{}", row_id.as_str(), property_id.as_str()));
-
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO row_values (row_id, property_id, value_json, updated_at, hlc) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(row_id, property_id) DO UPDATE SET \
-             value_json = excluded.value_json, updated_at = excluded.updated_at, hlc = excluded.hlc",
-            params![row_id.as_str(), property_id.as_str(), value_json, ts, hlc],
-        )?;
-        insert_sync_op(
-            &tx,
-            "row_value",
-            &composite_id,
-            SyncOpKind::Upsert,
-            &sync_payload,
-            &hlc,
-            ts,
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.set_row_value_impl(row_id, property_id, value)
     }
 
     fn query_database(
@@ -1896,102 +1240,8 @@ impl Store for SqliteStore {
         config: &DbViewConfig,
         quick_search: Option<&str>,
     ) -> CoreResult<DatabaseQueryResult> {
-        let conn = self.lock_conn()?;
-        let properties = list_db_properties_conn(&conn, database_id)?;
-        let raw_rows = list_db_rows_conn(&conn, database_id)?;
-
-        // 收集所有 Relation 引用到的外部行，供 Rollup 聚合
-        let mut related_rows: HashMap<Id, DbRow> = HashMap::new();
-        for prop in &properties {
-            if prop.prop_type == PropertyType::Relation
-                && let Some(target_db_id) = &prop.config.relation_database_id
-            {
-                for r in list_db_rows_conn(&conn, target_db_id)? {
-                    related_rows.insert(r.page.id.clone(), r);
-                }
-            }
-        }
-        // 同时允许同行库内自关联
-        for r in &raw_rows {
-            related_rows
-                .entry(r.page.id.clone())
-                .or_insert_with(|| r.clone());
-        }
-
-        Ok(execute_database_query(
-            &properties,
-            &raw_rows,
-            &related_rows,
-            config,
-            quick_search,
-        ))
+        self.query_database_impl(database_id, config, quick_search)
     }
-}
-
-fn list_db_properties_conn(conn: &Connection, database_id: &Id) -> CoreResult<Vec<DbProperty>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, database_id, name, prop_type, config_json, ai_autofill_json, position, updated_at, hlc \
-         FROM db_properties WHERE database_id = ?1 ORDER BY position ASC, id ASC",
-    )?;
-    let rows = stmt.query_map(params![database_id.as_str()], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, Option<String>>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, i64>(7)?,
-            row.get::<_, String>(8)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, db_id, name, pt, cfg_json, ai_json, pos, updated_at, hlc) = row?;
-        let prop_type = PropertyType::parse(&pt).unwrap_or(PropertyType::Text);
-        let config: PropertyConfig = serde_json::from_str(&cfg_json).unwrap_or_default();
-        let ai_autofill: Option<AiAutofillConfig> =
-            ai_json.and_then(|s| serde_json::from_str(&s).ok());
-        out.push(DbProperty {
-            id: Id::from_raw(id),
-            database_id: Id::from_raw(db_id),
-            name,
-            prop_type,
-            config,
-            ai_autofill,
-            position: pos,
-            updated_at,
-            hlc,
-        });
-    }
-    Ok(out)
-}
-
-fn list_db_rows_conn(conn: &Connection, database_id: &Id) -> CoreResult<Vec<DbRow>> {
-    let sql = format!(
-        "{PAGE_SELECT} WHERE trashed_at IS NULL AND kind = 'row' AND parent_id = ?1 \
-         ORDER BY position ASC, id ASC"
-    );
-    let pages = query_pages_with_param(conn, &sql, Some(database_id.as_str()))?;
-    let mut out = Vec::with_capacity(pages.len());
-    for page in pages {
-        let mut stmt = conn.prepare(
-            "SELECT property_id, value_json FROM row_values WHERE row_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![page.id.as_str()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut values = HashMap::new();
-        for r in rows {
-            let (pid, vjson) = r?;
-            if let Ok(val) = serde_json::from_str::<PropertyValue>(&vjson) {
-                values.insert(Id::from_raw(pid), val);
-            }
-        }
-        out.push(DbRow { page, values });
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

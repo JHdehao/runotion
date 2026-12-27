@@ -80,7 +80,7 @@ pub fn full_page_database_view(
 
     if let Some(qr) = &s.db_query {
         let body = match active_vt {
-            DbViewType::Table => render_table_view(&page.id, qr, s.locale, t, m, false),
+            DbViewType::Table => render_table_view(s, &page.id, qr, s.locale, t, m, false),
             DbViewType::Board => render_board_view(s, &page.id, qr, t, m),
             DbViewType::Calendar => {
                 render_calendar_view(&page.id, qr, s.db_cal_year, s.db_cal_month, t, m)
@@ -192,7 +192,7 @@ pub fn inline_database_block_view(
             el().w_full()
                 .px(8.0)
                 .py(6.0)
-                .child(render_table_view(database_id, &qr, s.locale, t, m, true)),
+                .child(render_table_view(s, database_id, &qr, s.locale, t, m, true)),
         )
 }
 
@@ -210,12 +210,28 @@ fn view_type_label(vt: DbViewType, locale: Locale) -> &'static str {
 
 fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics) -> El {
     let mut tabs = row().gap(4.0).center_y();
+    let mut seen_types = std::collections::HashSet::new();
     for v in &s.db_views {
         let active = s.active_db_view_id.as_ref() == Some(&v.id);
         let vid = v.id.clone();
         let vt_lbl = view_type_label(v.view_type, s.locale);
+        let first_of_type = seen_types.insert(v.view_type.as_str());
+        let tab_key = if first_of_type {
+            format!("db-tab-{}", v.view_type.as_str())
+        } else {
+            format!("db-tab-{}", v.id)
+        };
+        let display_label = if first_of_type {
+            if m.is_mobile() {
+                vt_lbl.to_string()
+            } else {
+                format!("{} {}", v.view_type.icon(), vt_lbl)
+            }
+        } else {
+            format!("{} {}", v.view_type.icon(), v.name)
+        };
         tabs = tabs.child(
-            el().key(format!("db-tab-{}", v.view_type.as_str()))
+            el().key(tab_key)
                 .h(30.0)
                 .px(9.0)
                 .radius(radius::SM)
@@ -229,18 +245,40 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut AppState| st.select_db_view(&vid))
                 .child(
-                    text(if m.is_mobile() {
-                        vt_lbl.to_string()
-                    } else {
-                        format!("{} {}", v.view_type.icon(), vt_lbl)
-                    })
-                    .font(if active {
-                        ui_ty::SIDEBAR_ACTIVE
-                    } else {
-                        ui_ty::CAPTION
-                    })
-                    .color(if active { t.ink } else { t.ink_secondary }),
+                    text(display_label)
+                        .font(if active {
+                            ui_ty::SIDEBAR_ACTIVE
+                        } else {
+                            ui_ty::CAPTION
+                        })
+                        .color(if active { t.ink } else { t.ink_secondary }),
                 ),
+        );
+    }
+    tabs = tabs.child(
+        el().key("db-add-view-btn")
+            .h(26.0)
+            .px(7.0)
+            .radius(radius::SM)
+            .center()
+            .hover(t.hover)
+            .cursor(Cursor::Pointer)
+            .help(s.locale.t("新增表格视图", "Add new view"))
+            .on_press(|st: &mut AppState| st.add_db_view(DbViewType::Table))
+            .child(text("+").font(ui_ty::CAPTION).color(t.ink_muted)),
+    );
+    if s.db_views.len() > 1 {
+        tabs = tabs.child(
+            el().key("db-del-view-btn")
+                .h(26.0)
+                .px(6.0)
+                .radius(radius::SM)
+                .center()
+                .hover(t.danger_soft)
+                .cursor(Cursor::Pointer)
+                .help(s.locale.t("删除当前视图", "Delete active view"))
+                .on_press(|st: &mut AppState| st.delete_active_db_view())
+                .child(text("×").font(ui_ty::CAPTION).color(t.ink_muted)),
         );
     }
 

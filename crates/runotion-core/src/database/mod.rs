@@ -1,0 +1,832 @@
+//! Phase 3：Notion 数据库引擎（17 种属性、Filter/Sort/Group、Relation/Rollup、Formula AST、AI Autofill）
+
+mod formula;
+mod query;
+
+pub use formula::eval_formula;
+pub use query::execute_database_query;
+
+use crate::id::Id;
+use crate::model::Page;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+/// 17 种 Notion 标准数据库属性类型
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PropertyType {
+    Title,
+    Text,
+    Number,
+    Select,
+    MultiSelect,
+    Status,
+    Date,
+    Checkbox,
+    Url,
+    Email,
+    Phone,
+    Files,
+    Relation,
+    Rollup,
+    Formula,
+    CreatedTime,
+    LastEditedTime,
+}
+
+impl PropertyType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Text => "text",
+            Self::Number => "number",
+            Self::Select => "select",
+            Self::MultiSelect => "multi_select",
+            Self::Status => "status",
+            Self::Date => "date",
+            Self::Checkbox => "checkbox",
+            Self::Url => "url",
+            Self::Email => "email",
+            Self::Phone => "phone",
+            Self::Files => "files",
+            Self::Relation => "relation",
+            Self::Rollup => "rollup",
+            Self::Formula => "formula",
+            Self::CreatedTime => "created_time",
+            Self::LastEditedTime => "last_edited_time",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "title" => Some(Self::Title),
+            "text" => Some(Self::Text),
+            "number" => Some(Self::Number),
+            "select" => Some(Self::Select),
+            "multi_select" => Some(Self::MultiSelect),
+            "status" => Some(Self::Status),
+            "date" => Some(Self::Date),
+            "checkbox" => Some(Self::Checkbox),
+            "url" => Some(Self::Url),
+            "email" => Some(Self::Email),
+            "phone" => Some(Self::Phone),
+            "files" => Some(Self::Files),
+            "relation" => Some(Self::Relation),
+            "rollup" => Some(Self::Rollup),
+            "formula" => Some(Self::Formula),
+            "created_time" => Some(Self::CreatedTime),
+            "last_edited_time" => Some(Self::LastEditedTime),
+            _ => None,
+        }
+    }
+
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Title => "Aa",
+            Self::Text => "≡",
+            Self::Number => "#",
+            Self::Select => "▾",
+            Self::MultiSelect => "☰",
+            Self::Status => "◉",
+            Self::Date => "📅",
+            Self::Checkbox => "☑",
+            Self::Url => "🔗",
+            Self::Email => "@",
+            Self::Phone => "☎",
+            Self::Files => "📎",
+            Self::Relation => "↗",
+            Self::Rollup => "Σ",
+            Self::Formula => "fx",
+            Self::CreatedTime => "◷",
+            Self::LastEditedTime => "↻",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Title => "标题",
+            Self::Text => "文本",
+            Self::Number => "数字",
+            Self::Select => "单选",
+            Self::MultiSelect => "多选",
+            Self::Status => "状态",
+            Self::Date => "日期",
+            Self::Checkbox => "复选框",
+            Self::Url => "网址",
+            Self::Email => "邮箱",
+            Self::Phone => "电话",
+            Self::Files => "附件",
+            Self::Relation => "关联",
+            Self::Rollup => "汇总",
+            Self::Formula => "公式",
+            Self::CreatedTime => "创建时间",
+            Self::LastEditedTime => "更新时间",
+        }
+    }
+
+    pub fn is_computed(&self) -> bool {
+        matches!(
+            self,
+            Self::Rollup | Self::Formula | Self::CreatedTime | Self::LastEditedTime
+        )
+    }
+
+    pub const ALL: &'static [PropertyType] = &[
+        Self::Title,
+        Self::Text,
+        Self::Number,
+        Self::Select,
+        Self::MultiSelect,
+        Self::Status,
+        Self::Date,
+        Self::Checkbox,
+        Self::Url,
+        Self::Email,
+        Self::Phone,
+        Self::Files,
+        Self::Relation,
+        Self::Rollup,
+        Self::Formula,
+        Self::CreatedTime,
+        Self::LastEditedTime,
+    ];
+}
+
+/// Select / MultiSelect / Status 选项定义
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectOption {
+    pub id: String,
+    pub name: String,
+    /// Notion 语义色 Token（gray/blue/green/yellow/orange/red/purple/pink/brown）
+    pub color: String,
+}
+
+impl SelectOption {
+    pub fn new(name: impl Into<String>, color: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            id: name.clone(),
+            name,
+            color: color.into(),
+        }
+    }
+}
+
+/// Rollup 聚合函数
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollupAgg {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    PercentChecked,
+    ShowOriginal,
+}
+
+/// 属性类型配置（存在 `db_properties.config_json`）
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PropertyConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SelectOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_database_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollup_relation_prop_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollup_target_prop_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollup_agg: Option<RollupAgg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_expr: Option<String>,
+}
+
+/// AI Autofill 列配置（存在 `db_properties.ai_autofill_json`）
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiAutofillConfig {
+    pub prompt: String,
+    #[serde(default)]
+    pub auto_on_new_row: bool,
+}
+
+/// 数据库属性列定义（对应 `db_properties` 表）
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DbProperty {
+    pub id: Id,
+    pub database_id: Id,
+    pub name: String,
+    pub prop_type: PropertyType,
+    pub config: PropertyConfig,
+    pub ai_autofill: Option<AiAutofillConfig>,
+    pub position: String,
+    pub updated_at: i64,
+    pub hlc: String,
+}
+
+/// 17 种属性单元格运行时值
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PropertyValue {
+    #[default]
+    Empty,
+    Text {
+        value: String,
+    },
+    Number {
+        value: f64,
+    },
+    Select {
+        value: String,
+    },
+    MultiSelect {
+        values: Vec<String>,
+    },
+    Status {
+        value: String,
+    },
+    Date {
+        /// ISO 日期 `YYYY-MM-DD`（可选时间）
+        start: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<String>,
+    },
+    Checkbox {
+        value: bool,
+    },
+    Url {
+        value: String,
+    },
+    Email {
+        value: String,
+    },
+    Phone {
+        value: String,
+    },
+    Files {
+        names: Vec<String>,
+    },
+    Relation {
+        row_ids: Vec<Id>,
+    },
+    Timestamp {
+        ms: i64,
+    },
+}
+
+impl PropertyValue {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Text { value }
+            | Self::Select { value }
+            | Self::Status { value }
+            | Self::Url { value }
+            | Self::Email { value }
+            | Self::Phone { value } => value.trim().is_empty(),
+            Self::Date { start, .. } => start.trim().is_empty(),
+            Self::MultiSelect { values } => values.is_empty(),
+            Self::Files { names } => names.is_empty(),
+            Self::Relation { row_ids } => row_ids.is_empty(),
+            Self::Number { .. } | Self::Checkbox { .. } | Self::Timestamp { .. } => false,
+        }
+    }
+
+    pub fn as_number(&self) -> Option<f64> {
+        match self {
+            Self::Number { value } => Some(*value),
+            Self::Text { value } => value.trim().parse::<f64>().ok(),
+            Self::Checkbox { value } => Some(if *value { 1.0 } else { 0.0 }),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Checkbox { value } => *value,
+            Self::Number { value } => *value != 0.0,
+            _ => !self.is_empty(),
+        }
+    }
+
+    /// 供表格/卡片/公式展示的人类可读格式化文本
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Text { value }
+            | Self::Select { value }
+            | Self::Status { value }
+            | Self::Url { value }
+            | Self::Email { value }
+            | Self::Phone { value } => value.clone(),
+            Self::Number { value } => {
+                if (value.fract()).abs() < 1e-9 {
+                    format!("{:.0}", value)
+                } else {
+                    format!("{:.2}", value)
+                }
+            }
+            Self::MultiSelect { values } => values.join(", "),
+            Self::Date { start, end } => match end {
+                Some(e) if !e.is_empty() => format!("{start} → {e}"),
+                _ => start.clone(),
+            },
+            Self::Checkbox { value } => {
+                if *value {
+                    "✓".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            Self::Files { names } => names.join(", "),
+            Self::Relation { row_ids } => {
+                if row_ids.is_empty() {
+                    String::new()
+                } else {
+                    format!("↗ {} 项", row_ids.len())
+                }
+            }
+            Self::Timestamp { ms } => format_timestamp_date(*ms),
+        }
+    }
+}
+
+/// 将毫秒时间戳转换为 `YYYY-MM-DD`（纯整数 Howard Hinnant 算法，零外部日期依赖，全端 iOS 兼容）
+pub fn format_timestamp_date(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 解析 `YYYY-MM-DD` 为自 Unix 纪元起的天数
+pub fn parse_iso_date_days(raw: &str) -> Option<i64> {
+    let prefix = raw.trim().get(..10)?;
+    let mut parts = prefix.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// 解析 `YYYY-MM-DD` 为 `(year, month, day)`
+pub fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32)> {
+    let prefix = raw.trim().get(..10)?;
+    let mut parts = prefix.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m, d)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// 某年某月的总天数与 1 号的星期（0=周日 .. 6=周六）
+pub fn month_calendar_grid(year: i32, month: u32) -> (u32, u32) {
+    let first_days = days_from_civil(i64::from(year), month, 1);
+    // 1970-01-01 是星期四 (4)
+    let first_weekday = ((first_days + 4).rem_euclid(7)) as u32;
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_days = days_from_civil(i64::from(ny), nm, 1);
+    let days_in_month = (next_days - first_days).max(28) as u32;
+    (first_weekday, days_in_month)
+}
+
+/// 统一值比较（用于 Sort）
+pub fn compare_values(a: &PropertyValue, b: &PropertyValue) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    match (a, b) {
+        (PropertyValue::Number { value: x }, PropertyValue::Number { value: y }) => {
+            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (PropertyValue::Checkbox { value: x }, PropertyValue::Checkbox { value: y }) => x.cmp(y),
+        (PropertyValue::Timestamp { ms: x }, PropertyValue::Timestamp { ms: y }) => x.cmp(y),
+        (PropertyValue::Date { start: x, .. }, PropertyValue::Date { start: y, .. }) => x.cmp(y),
+        _ => a
+            .display_text()
+            .to_lowercase()
+            .cmp(&b.display_text().to_lowercase()),
+    }
+}
+
+/// 5 种数据库视图类型（与 `db_views.view_type` CHECK 一致）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbViewType {
+    Table,
+    Board,
+    Calendar,
+    List,
+    Gallery,
+}
+
+impl DbViewType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Board => "board",
+            Self::Calendar => "calendar",
+            Self::List => "list",
+            Self::Gallery => "gallery",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "table" => Some(Self::Table),
+            "board" => Some(Self::Board),
+            "calendar" => Some(Self::Calendar),
+            "list" => Some(Self::List),
+            "gallery" => Some(Self::Gallery),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Table => "表格",
+            Self::Board => "看板",
+            Self::Calendar => "日历",
+            Self::List => "列表",
+            Self::Gallery => "画廊",
+        }
+    }
+
+    pub fn icon(&self) -> &'static str {
+        match self {
+            Self::Table => "⊞",
+            Self::Board => "⫼",
+            Self::Calendar => "📅",
+            Self::List => "☰",
+            Self::Gallery => "▦",
+        }
+    }
+}
+
+/// 筛选运算符
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Equals,
+    NotEquals,
+    Contains,
+    NotContains,
+    IsEmpty,
+    IsNotEmpty,
+    GreaterThan,
+    LessThan,
+    Checked,
+    Unchecked,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilterRule {
+    pub property_id: Id,
+    pub op: FilterOp,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterCombinator {
+    #[default]
+    And,
+    Or,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FilterGroup {
+    #[serde(default)]
+    pub combinator: FilterCombinator,
+    #[serde(default)]
+    pub rules: Vec<FilterRule>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    #[default]
+    Asc,
+    Desc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortRule {
+    pub property_id: Id,
+    pub direction: SortDirection,
+}
+
+/// 视图配置（存在 `db_views.config_json`）
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DbViewConfig {
+    #[serde(default)]
+    pub filter: FilterGroup,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sorts: Vec<SortRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by_property_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_property_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_property_ids: Vec<Id>,
+}
+
+/// 数据库视图记录（对应 `db_views` 表）
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DbView {
+    pub id: Id,
+    pub database_id: Id,
+    pub name: String,
+    pub view_type: DbViewType,
+    pub config: DbViewConfig,
+    pub position: String,
+    pub updated_at: i64,
+    pub hlc: String,
+}
+
+/// 一条完整的数据库行（行即 `PageKind::Row` 页面 + 所有属性值映射）
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DbRow {
+    pub page: Page,
+    pub values: HashMap<Id, PropertyValue>,
+}
+
+/// 经引擎计算后的数据库行（含 Title/Timestamp/Rollup/Formula 计算结果）
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedRow {
+    pub page: Page,
+    pub values: HashMap<Id, PropertyValue>,
+}
+
+/// 查询结果分组（用于 Board 看板或分组列表）
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowGroup {
+    pub key: String,
+    pub color: String,
+    pub rows: Vec<ComputedRow>,
+}
+
+/// 完整查询输出
+#[derive(Clone, Debug, PartialEq)]
+pub struct DatabaseQueryResult {
+    pub properties: Vec<DbProperty>,
+    pub rows: Vec<ComputedRow>,
+    pub groups: Vec<RowGroup>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::model::{PageKind, PageStyle};
+
+    fn dummy_prop(name: &str, pt: PropertyType, config: PropertyConfig) -> DbProperty {
+        DbProperty {
+            id: Id::new(),
+            database_id: Id::new(),
+            name: name.to_string(),
+            prop_type: pt,
+            config,
+            ai_autofill: None,
+            position: "a0".to_string(),
+            updated_at: 1000,
+            hlc: "0".to_string(),
+        }
+    }
+
+    fn dummy_page(title: &str) -> Page {
+        Page {
+            id: Id::new(),
+            parent_id: None,
+            kind: PageKind::Row,
+            title: title.to_string(),
+            icon: None,
+            cover: None,
+            style: PageStyle::default(),
+            position: "a0".to_string(),
+            is_favorite: false,
+            trashed_at: None,
+            created_at: 1_767_225_600_000, // 2026-01-01
+            updated_at: 1_767_312_000_000, // 2026-01-02
+            hlc: "0".to_string(),
+        }
+    }
+
+    #[test]
+    fn all_17_property_types_roundtrip_and_format() {
+        assert_eq!(PropertyType::ALL.len(), 17);
+        for pt in PropertyType::ALL {
+            assert_eq!(PropertyType::parse(pt.as_str()), Some(*pt));
+            assert!(!pt.icon().is_empty());
+            assert!(!pt.display_label().is_empty());
+        }
+        assert_eq!(format_timestamp_date(0), "1970-01-01");
+        assert_eq!(
+            parse_iso_date_days("2026-12-26").unwrap()
+                - parse_iso_date_days("2026-12-20").unwrap(),
+            6
+        );
+    }
+
+    #[test]
+    fn formula_ast_arithmetic_logic_and_builtins() {
+        let p_hours = dummy_prop("工时", PropertyType::Number, PropertyConfig::default());
+        let p_done = dummy_prop("完成", PropertyType::Checkbox, PropertyConfig::default());
+        let p_due = dummy_prop("截止", PropertyType::Date, PropertyConfig::default());
+        let props: HashMap<&str, &DbProperty> = [
+            ("工时", &p_hours),
+            ("完成", &p_done),
+            ("截止", &p_due),
+        ]
+        .into_iter()
+        .collect();
+        let vals: HashMap<Id, PropertyValue> = [
+            (p_hours.id.clone(), PropertyValue::Number { value: 6.0 }),
+            (p_done.id.clone(), PropertyValue::Checkbox { value: false }),
+            (
+                p_due.id.clone(),
+                PropertyValue::Date {
+                    start: "2026-12-30".into(),
+                    end: None,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        assert_eq!(
+            eval_formula(r#"prop("工时") * 2 + 3"#, &props, &vals).unwrap(),
+            PropertyValue::Number { value: 15.0 }
+        );
+        assert_eq!(
+            eval_formula(
+                r#"if(prop("完成"), "已完成", concat("剩余 ", format(prop("工时")), "h"))"#,
+                &props,
+                &vals
+            )
+            .unwrap(),
+            PropertyValue::Text {
+                value: "剩余 6h".into()
+            }
+        );
+        assert_eq!(
+            eval_formula(r#"dateBetween(prop("截止"), "2026-12-26")"#, &props, &vals).unwrap(),
+            PropertyValue::Number { value: 4.0 }
+        );
+    }
+
+    #[test]
+    fn query_computes_rollup_formula_filter_sort_and_group() {
+        let p_title = dummy_prop("名称", PropertyType::Title, PropertyConfig::default());
+        let p_status = dummy_prop(
+            "状态",
+            PropertyType::Status,
+            PropertyConfig {
+                options: vec![
+                    SelectOption::new("待办", "gray"),
+                    SelectOption::new("进行中", "blue"),
+                    SelectOption::new("已完成", "green"),
+                ],
+                ..Default::default()
+            },
+        );
+        let p_rel = dummy_prop("子任务", PropertyType::Relation, PropertyConfig::default());
+        let sub_done_prop_id = Id::new();
+        let p_rollup = dummy_prop(
+            "子任务进度",
+            PropertyType::Rollup,
+            PropertyConfig {
+                rollup_relation_prop_id: Some(p_rel.id.clone()),
+                rollup_target_prop_id: Some(sub_done_prop_id.clone()),
+                rollup_agg: Some(RollupAgg::PercentChecked),
+                ..Default::default()
+            },
+        );
+        let p_formula = dummy_prop(
+            "标签",
+            PropertyType::Formula,
+            PropertyConfig {
+                formula_expr: Some(r#"concat(format(round(prop("子任务进度"))), "%")"#.into()),
+                ..Default::default()
+            },
+        );
+
+        let sub1 = DbRow {
+            page: dummy_page("子1"),
+            values: [(sub_done_prop_id.clone(), PropertyValue::Checkbox { value: true })]
+                .into_iter()
+                .collect(),
+        };
+        let sub2 = DbRow {
+            page: dummy_page("子2"),
+            values: [(sub_done_prop_id, PropertyValue::Checkbox { value: false })]
+                .into_iter()
+                .collect(),
+        };
+        let related: HashMap<Id, DbRow> = [
+            (sub1.page.id.clone(), sub1.clone()),
+            (sub2.page.id.clone(), sub2.clone()),
+        ]
+        .into_iter()
+        .collect();
+
+        let r1 = DbRow {
+            page: dummy_page("B 计划"),
+            values: [
+                (
+                    p_status.id.clone(),
+                    PropertyValue::Status {
+                        value: "进行中".into(),
+                    },
+                ),
+                (
+                    p_rel.id.clone(),
+                    PropertyValue::Relation {
+                        row_ids: vec![sub1.page.id.clone(), sub2.page.id.clone()],
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let r2 = DbRow {
+            page: dummy_page("A 计划"),
+            values: [(
+                p_status.id.clone(),
+                PropertyValue::Status {
+                    value: "待办".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+
+        let props = vec![p_title.clone(), p_status.clone(), p_rel, p_rollup, p_formula.clone()];
+        let cfg = DbViewConfig {
+            sorts: vec![SortRule {
+                property_id: p_title.id.clone(),
+                direction: SortDirection::Asc,
+            }],
+            group_by_property_id: Some(p_status.id.clone()),
+            ..Default::default()
+        };
+
+        let res = execute_database_query(&props, &[r1, r2], &related, &cfg, None);
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0].page.title, "A 计划");
+        assert_eq!(res.rows[1].page.title, "B 计划");
+        assert_eq!(
+            res.rows[1].values.get(&p_formula.id),
+            Some(&PropertyValue::Text {
+                value: "50%".into()
+            })
+        );
+        // 3 个预设泳道都保留
+        assert_eq!(res.groups.len(), 3);
+        assert_eq!(res.groups[0].rows.len(), 1);
+        assert_eq!(res.groups[1].rows.len(), 1);
+        assert_eq!(res.groups[2].rows.len(), 0);
+    }
+}

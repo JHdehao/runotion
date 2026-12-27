@@ -1318,4 +1318,41 @@ mod tests {
             let _ = std::fs::remove_file(crate::resolve_standard_data_dir().join(rel));
         }
     }
+
+    #[test]
+    fn database_view_management_and_arbitrary_column_sort_persist() {
+        use runotion_core::DbViewType;
+
+        let mut st = AppState::new_in_memory();
+        st.apply_template("projects_tasks");
+        let orig_views = st.db_views.len();
+
+        // 新增一个视图并校验数量增长
+        st.add_db_view(DbViewType::Table);
+        assert_eq!(st.db_views.len(), orig_views + 1);
+
+        // 按非 Title 列点击排序并验证持久化
+        let prop_id = st
+            .db_query
+            .as_ref()
+            .unwrap()
+            .properties
+            .get(1)
+            .unwrap()
+            .id
+            .clone();
+        st.toggle_db_sort_by_property(&prop_id);
+        assert_eq!(st.db_sort_prop_id.as_ref(), Some(&prop_id));
+        assert_eq!(st.db_sort_asc, Some(true));
+
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("db-add-view-btn").is_some());
+        assert!(rt.find("db-del-view-btn").is_some());
+        assert!(rt.find(&format!("db-col-sort-{prop_id}")).is_some());
+
+        // 删除刚新增的自定义视图
+        rt.update(|s, _| s.delete_active_db_view());
+        assert_eq!(rt.state.db_views.len(), orig_views);
+    }
 }

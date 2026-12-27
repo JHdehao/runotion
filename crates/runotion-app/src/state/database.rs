@@ -4,9 +4,9 @@ use super::{AppState, PeekMode, RowPeekState};
 use crate::i18n::Locale;
 use rune::TextEdit;
 use runotion_core::{
-    AiAutofillConfig, BlockKind, DbProperty, DbView, FilterGroup, FilterOp, FilterRule, Id,
-    PropertyConfig, PropertyType, PropertyValue, RichText, SelectOption, SortDirection, SortRule,
-    Store, UpdatePagePatch, now_ms, position,
+    AiAutofillConfig, BlockKind, DbProperty, DbView, DbViewConfig, DbViewType, FilterGroup,
+    FilterOp, FilterRule, Id, PropertyConfig, PropertyType, PropertyValue, RichText, SelectOption,
+    SortDirection, SortRule, Store, UpdatePagePatch, now_ms, position,
 };
 use std::collections::HashMap;
 
@@ -74,17 +74,28 @@ impl AppState {
                 ..Default::default()
             };
         }
-        if let Some(asc) = self.db_sort_asc
-            && let Some(tp) = props.iter().find(|p| p.prop_type == PropertyType::Title)
-        {
-            cfg.sorts = vec![SortRule {
-                property_id: tp.id.clone(),
-                direction: if asc {
-                    SortDirection::Asc
-                } else {
-                    SortDirection::Desc
-                },
-            }];
+        if let Some(asc) = self.db_sort_asc {
+            let target_prop = self
+                .db_sort_prop_id
+                .as_ref()
+                .filter(|pid| props.iter().any(|p| &p.id == *pid))
+                .cloned()
+                .or_else(|| {
+                    props
+                        .iter()
+                        .find(|p| p.prop_type == PropertyType::Title)
+                        .map(|p| p.id.clone())
+                });
+            if let Some(pid) = target_prop {
+                cfg.sorts = vec![SortRule {
+                    property_id: pid,
+                    direction: if asc {
+                        SortDirection::Asc
+                    } else {
+                        SortDirection::Desc
+                    },
+                }];
+            }
         }
 
         let q = self.db_search.text.trim().to_string();
@@ -112,6 +123,7 @@ impl AppState {
             .map(|r| r.value.clone())
             .filter(|v| !v.is_empty());
         self.db_sort_asc = cfg.sorts.first().map(|s| s.direction == SortDirection::Asc);
+        self.db_sort_prop_id = cfg.sorts.first().map(|s| s.property_id.clone());
     }
 
     /// 将当前筛选状态与排序规则写回当前 `DbView` 并持久化到 SQLite
@@ -139,17 +151,30 @@ impl AppState {
         } else {
             FilterGroup::default()
         };
-        view.config.sorts = if let Some(asc) = self.db_sort_asc
-            && let Some(tp) = props.iter().find(|p| p.prop_type == PropertyType::Title)
-        {
-            vec![SortRule {
-                property_id: tp.id.clone(),
-                direction: if asc {
-                    SortDirection::Asc
-                } else {
-                    SortDirection::Desc
-                },
-            }]
+        view.config.sorts = if let Some(asc) = self.db_sort_asc {
+            let sort_pid = self
+                .db_sort_prop_id
+                .as_ref()
+                .filter(|pid| props.iter().any(|p| &p.id == *pid))
+                .cloned()
+                .or_else(|| {
+                    props
+                        .iter()
+                        .find(|p| p.prop_type == PropertyType::Title)
+                        .map(|p| p.id.clone())
+                });
+            sort_pid
+                .map(|property_id| {
+                    vec![SortRule {
+                        property_id,
+                        direction: if asc {
+                            SortDirection::Asc
+                        } else {
+                            SortDirection::Desc
+                        },
+                    }]
+                })
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -192,8 +217,85 @@ impl AppState {
             Some(true) => Some(false),
             Some(false) => None,
         };
+        if self.db_sort_asc.is_none() {
+            self.db_sort_prop_id = None;
+        }
         self.persist_active_db_view_config();
         self.reload_active_database();
+    }
+
+    /// 点击表格任意列表头按该列排序（升序 → 降序 → 清除）并持久化到当前视图
+    pub fn toggle_db_sort_by_property(&mut self, prop_id: &Id) {
+        if self.db_sort_prop_id.as_ref() == Some(prop_id) {
+            self.db_sort_asc = match self.db_sort_asc {
+                None => Some(true),
+                Some(true) => Some(false),
+                Some(false) => {
+                    self.db_sort_prop_id = None;
+                    None
+                }
+            };
+        } else {
+            self.db_sort_prop_id = Some(prop_id.clone());
+            self.db_sort_asc = Some(true);
+        }
+        self.persist_active_db_view_config();
+        self.reload_active_database();
+    }
+
+    /// 为当前数据库新增一个自定义视图并立即切换
+    pub fn add_db_view(&mut self, view_type: DbViewType) {
+        let Some(db_id) = self.active_page_id.clone() else {
+            return;
+        };
+        let next_pos = self
+            .db_views
+            .last()
+            .map(|v| position::after(&v.position))
+            .unwrap_or_else(position::first);
+        let idx = self.db_views.len() + 1;
+        let name = match (view_type, self.locale) {
+            (DbViewType::Table, Locale::ZhCn) => format!("表格 {idx}"),
+            (DbViewType::Board, Locale::ZhCn) => format!("看板 {idx}"),
+            (DbViewType::Calendar, Locale::ZhCn) => format!("日历 {idx}"),
+            (DbViewType::List, Locale::ZhCn) => format!("列表 {idx}"),
+            (DbViewType::Gallery, Locale::ZhCn) => format!("画廊 {idx}"),
+            (DbViewType::Table, Locale::EnUs) => format!("Table {idx}"),
+            (DbViewType::Board, Locale::EnUs) => format!("Board {idx}"),
+            (DbViewType::Calendar, Locale::EnUs) => format!("Calendar {idx}"),
+            (DbViewType::List, Locale::EnUs) => format!("List {idx}"),
+            (DbViewType::Gallery, Locale::EnUs) => format!("Gallery {idx}"),
+        };
+        let view = DbView {
+            id: Id::new(),
+            database_id: db_id,
+            name,
+            view_type,
+            config: DbViewConfig::default(),
+            position: next_pos,
+            updated_at: now_ms(),
+            hlc: String::new(),
+        };
+        if let Ok(saved) = self.store.upsert_db_view(&view) {
+            self.active_db_view_id = Some(saved.id);
+            self.reload_active_database();
+            self.sync_db_toolbar_from_active_view();
+        }
+    }
+
+    /// 删除当前激活的数据库视图（至少保留 1 个视图防止空壳）
+    pub fn delete_active_db_view(&mut self) {
+        if self.db_views.len() <= 1 {
+            return;
+        }
+        let Some(vid) = self.active_db_view_id.clone() else {
+            return;
+        };
+        if self.store.delete_db_view(&vid).is_ok() {
+            self.active_db_view_id = None;
+            self.reload_active_database();
+            self.sync_db_toolbar_from_active_view();
+        }
     }
 
     /// 看板拖拽生命周期与跨列改状态

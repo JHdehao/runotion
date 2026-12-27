@@ -10,7 +10,10 @@ use runotion_agent::agent::RunScope;
 use runotion_agent::retrieval::HybridRetriever;
 use runotion_agent::tools::{ToolContext, execute_tool, tool_specs};
 use runotion_agent::undo::ChangesetRecorder;
-use runotion_core::{Id, SqliteStore, Store, TxSource};
+use runotion_core::{
+    BlockKind, DbViewConfig, Id, PageKind, PropertyType, PropertyValue, SqliteStore, Store,
+    TxSource, render_page_markdown,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -157,9 +160,9 @@ fn handle_connection(
         let body = json!({
             "ok": true,
             "server": "runotion-mcp",
-            "version": "0.1.0",
+            "version": env!("CARGO_PKG_VERSION"),
             "protocolVersion": "2024-11-05",
-            "tools": tool_specs(true).len(),
+            "tools": tool_specs(true).len() + extended_mcp_tool_specs().len(),
         })
         .to_string();
         write_http(&mut stream, 200, "OK", &body);
@@ -224,7 +227,7 @@ fn dispatch_rpc(
         }
         "ping" => (200, "OK", json_rpc_ok(req_id, json!({})).to_string()),
         "tools/list" => {
-            let tools: Vec<Value> = tool_specs(true)
+            let mut tools: Vec<Value> = tool_specs(true)
                 .into_iter()
                 .map(|t| {
                     json!({
@@ -234,6 +237,7 @@ fn dispatch_rpc(
                     })
                 })
                 .collect();
+            tools.extend(extended_mcp_tool_specs());
             (
                 200,
                 "OK",
@@ -248,10 +252,24 @@ fn dispatch_rpc(
                     json_rpc_error(req_id, -32602, "missing params.name").to_string(),
                 );
             };
-            let args_str = params
-                .get("arguments")
-                .map(Value::to_string)
-                .unwrap_or_else(|| "{}".to_string());
+            let args_val = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+            // 扩展 MCP 工具（数据库查询/行写入、反向链接、单页 Markdown 导出）
+            if let Some(ext_res) = execute_extended_mcp_tool(name, &args_val, store, on_write) {
+                let result = match ext_res {
+                    Ok(text) => json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false,
+                    }),
+                    Err(e) => json!({
+                        "content": [{ "type": "text", "text": format!("error: {e}") }],
+                        "isError": true,
+                    }),
+                };
+                return (200, "OK", json_rpc_ok(req_id, result).to_string());
+            }
+
+            let args_str = args_val.to_string();
 
             let mut recorder = ChangesetRecorder::default();
             let scope = RunScope::Workspace;
@@ -308,6 +326,253 @@ fn dispatch_rpc(
             "OK",
             json_rpc_error(req_id, -32601, &format!("method not found: {method}")).to_string(),
         ),
+    }
+}
+
+fn extended_mcp_tool_specs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "query_database",
+            "description": "Query a Runotion database by database_id with optional quick_search filter; returns properties and computed rows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "database_id": { "type": "string" },
+                    "quick_search": { "type": "string" }
+                },
+                "required": ["database_id"]
+            }
+        }),
+        json!({
+            "name": "upsert_database_row",
+            "description": "Create a new row in a Runotion database or update an existing row's property values by property name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "database_id": { "type": "string" },
+                    "row_id": { "type": "string", "description": "Optional existing row page ID to update; omit to create a new row." },
+                    "title": { "type": "string" },
+                    "values": { "type": "object", "description": "Map of property name -> string/number/bool value." }
+                },
+                "required": ["database_id"]
+            }
+        }),
+        json!({
+            "name": "list_backlinks",
+            "description": "Find all workspace pages linking to a target page_id via [[Title]] wikilinks or SubPage blocks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": { "type": "string" }
+                },
+                "required": ["page_id"]
+            }
+        }),
+        json!({
+            "name": "export_page_markdown",
+            "description": "Render a Runotion page or database as clean standard Markdown.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": { "type": "string" }
+                },
+                "required": ["page_id"]
+            }
+        }),
+    ]
+}
+
+fn json_val_to_property_value(pt: PropertyType, v: &Value) -> PropertyValue {
+    if v.is_null() {
+        return PropertyValue::Empty;
+    }
+    match pt {
+        PropertyType::Number => v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            .map(|value| PropertyValue::Number { value })
+            .unwrap_or(PropertyValue::Empty),
+        PropertyType::Checkbox => PropertyValue::Checkbox {
+            value: v
+                .as_bool()
+                .unwrap_or_else(|| matches!(v.as_str(), Some("true" | "1" | "yes"))),
+        },
+        PropertyType::Status => PropertyValue::Status {
+            value: v.as_str().unwrap_or("").to_string(),
+        },
+        PropertyType::Select => PropertyValue::Select {
+            value: v.as_str().unwrap_or("").to_string(),
+        },
+        PropertyType::Date => PropertyValue::Date {
+            start: v.as_str().unwrap_or("").to_string(),
+            end: None,
+        },
+        PropertyType::Url => PropertyValue::Url {
+            value: v.as_str().unwrap_or("").to_string(),
+        },
+        PropertyType::MultiSelect => {
+            let values = v
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            PropertyValue::MultiSelect { values }
+        }
+        _ => PropertyValue::Text {
+            value: v
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| v.to_string()),
+        },
+    }
+}
+
+fn execute_extended_mcp_tool(
+    name: &str,
+    args: &Value,
+    store: &SqliteStore,
+    on_write: Option<&OnWriteCallback>,
+) -> Option<Result<String, String>> {
+    match name {
+        "query_database" => Some((|| {
+            let db_id = args
+                .get("database_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing database_id".to_string())?;
+            let q = args.get("quick_search").and_then(Value::as_str);
+            let qr = store
+                .query_database(&Id::from_raw(db_id), &DbViewConfig::default(), q)
+                .map_err(|e| e.to_string())?;
+            let props: Vec<Value> = qr
+                .properties
+                .iter()
+                .map(|p| json!({ "id": p.id, "name": p.name, "type": format!("{:?}", p.prop_type) }))
+                .collect();
+            let rows: Vec<Value> = qr
+                .rows
+                .iter()
+                .map(|r| {
+                    let mut map = serde_json::Map::new();
+                    for p in &qr.properties {
+                        let val = if p.prop_type == PropertyType::Title {
+                            r.page.title.clone()
+                        } else {
+                            r.values
+                                .get(&p.id)
+                                .map(|v| v.display_text())
+                                .unwrap_or_default()
+                        };
+                        map.insert(p.name.clone(), Value::String(val));
+                    }
+                    json!({ "row_id": r.page.id, "title": r.page.title, "values": map })
+                })
+                .collect();
+            Ok(json!({ "database_id": db_id, "properties": props, "rows": rows }).to_string())
+        })()),
+        "upsert_database_row" => Some((|| {
+            let db_id_raw = args
+                .get("database_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing database_id".to_string())?;
+            let db_id = Id::from_raw(db_id_raw);
+            let props = store
+                .list_db_properties(&db_id)
+                .map_err(|e| e.to_string())?;
+            let vals_map = args.get("values").and_then(Value::as_object);
+            let mut pairs: Vec<(Id, PropertyValue)> = Vec::new();
+            if let Some(obj) = vals_map {
+                for (k, v) in obj {
+                    if let Some(p) = props
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(k) && p.prop_type != PropertyType::Title)
+                    {
+                        pairs.push((p.id.clone(), json_val_to_property_value(p.prop_type, v)));
+                    }
+                }
+            }
+            let row_id = if let Some(existing_raw) = args.get("row_id").and_then(Value::as_str) {
+                let rid = Id::from_raw(existing_raw);
+                if let Some(title) = args.get("title").and_then(Value::as_str) {
+                    let _ = store.update_page(
+                        &rid,
+                        runotion_core::UpdatePagePatch {
+                            title: Some(title.to_string()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                for (pid, pv) in &pairs {
+                    store
+                        .set_row_value(&rid, pid, pv)
+                        .map_err(|e| e.to_string())?;
+                }
+                rid
+            } else {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("New Item")
+                    .to_string();
+                let created = store
+                    .create_db_row(&db_id, title, &pairs)
+                    .map_err(|e| e.to_string())?;
+                created.page.id
+            };
+            if let Some(cb) = on_write {
+                cb();
+            }
+            Ok(json!({ "ok": true, "database_id": db_id, "row_id": row_id }).to_string())
+        })()),
+        "list_backlinks" => Some((|| {
+            let pid_raw = args
+                .get("page_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing page_id".to_string())?;
+            let target_id = Id::from_raw(pid_raw);
+            let target_page = store.get_page(&target_id).map_err(|e| e.to_string())?;
+            let target_lower = target_page.title.trim().to_lowercase();
+            let mut hits = Vec::new();
+            for p in store.list_all_active_pages().map_err(|e| e.to_string())? {
+                if p.id == target_id || p.kind == PageKind::Row {
+                    continue;
+                }
+                let blocks = store.list_blocks(&p.id).unwrap_or_default();
+                for b in &blocks {
+                    let is_sub = matches!(
+                        &b.kind,
+                        BlockKind::SubPage { target_page_id } if target_page_id == &target_id
+                    );
+                    let plain = b.content.plain_text();
+                    let is_wiki = !target_lower.is_empty()
+                        && crate::state::wikilinks::extract_wikilink_titles(&plain)
+                            .iter()
+                            .any(|t| t.to_lowercase() == target_lower);
+                    if is_sub || is_wiki {
+                        hits.push(json!({
+                            "source_page_id": p.id,
+                            "source_title": p.title,
+                            "snippet": plain,
+                        }));
+                        break;
+                    }
+                }
+            }
+            Ok(json!({ "page_id": target_id, "backlinks": hits }).to_string())
+        })()),
+        "export_page_markdown" => Some((|| {
+            let pid_raw = args
+                .get("page_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing page_id".to_string())?;
+            let page = store
+                .get_page(&Id::from_raw(pid_raw))
+                .map_err(|e| e.to_string())?;
+            render_page_markdown(store, &page).map_err(|e| e.to_string())
+        })()),
+        _ => None,
     }
 }
 
@@ -401,7 +666,7 @@ mod tests {
             &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         );
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 12);
 
         // 3. tools/call create_page + 触发 on_write 回调
         let created = post_json(
@@ -437,6 +702,58 @@ mod tests {
         );
         let text = search["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("MCP 创建测试页"));
+
+        // 5. 扩展工具：query_database / upsert_database_row / export_page_markdown / list_backlinks
+        let db = store
+            .create_default_database(None, "MCP 数据库".into(), None)
+            .unwrap();
+        let added = post_json(
+            &server.endpoint,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "upsert_database_row",
+                    "arguments": {
+                        "database_id": db.id,
+                        "title": "MCP 新增任务",
+                        "values": { "状态": "进行中" }
+                    }
+                }
+            }),
+        );
+        assert_eq!(added["result"]["isError"], false);
+
+        let queried = post_json(
+            &server.endpoint,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_database",
+                    "arguments": { "database_id": db.id, "quick_search": "MCP 新增任务" }
+                }
+            }),
+        );
+        let q_text = queried["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(q_text.contains("MCP 新增任务"));
+
+        let md_resp = post_json(
+            &server.endpoint,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_page_markdown",
+                    "arguments": { "page_id": db.id }
+                }
+            }),
+        );
+        let md_text = md_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(md_text.contains("# MCP 数据库"));
 
         server.shutdown();
     }
