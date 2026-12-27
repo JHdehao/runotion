@@ -42,9 +42,16 @@ impl SseParser {
         self.data_bytes = 0;
     }
 
+    /// 当前事件已损坏（含被丢弃的超长行）：丢到下一个空行边界为止。
+    fn poison_event(&mut self) {
+        self.dropping_event = true;
+        self.event = None;
+        self.reset_data();
+    }
+
     /// 喂入任意字节块，返回本块内完成的所有事件（空行分隔一帧）。
     /// 规则：`:` 开头为注释（keep-alive）忽略；无 data 行的空帧不产出；未知字段（`id:`/`retry:`）忽略。
-    /// 超长行（> [`MAX_LINE_BYTES`]）被丢弃至行尾；单事件 `data` 超过 [`MAX_EVENT_BYTES`] 时丢弃该帧。
+    /// 超长行（> [`MAX_LINE_BYTES`]）被丢弃至行尾并丢弃其所在事件；单事件 `data` 超过 [`MAX_EVENT_BYTES`] 时丢弃该帧。
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         let mut out = Vec::new();
         let mut rest = chunk;
@@ -87,6 +94,7 @@ impl SseParser {
                 if self.buf.len().saturating_add(rest.len()) > MAX_LINE_BYTES {
                     self.buf.clear();
                     self.skipping_line = true;
+                    self.poison_event();
                 } else {
                     self.buf.extend_from_slice(rest);
                 }
@@ -96,6 +104,7 @@ impl SseParser {
             if self.buf.len().saturating_add(segment.len()) > MAX_LINE_BYTES {
                 self.buf.clear();
                 self.skipping_line = true;
+                self.poison_event();
                 rest = &rest[pos..];
                 continue;
             }
@@ -191,7 +200,7 @@ impl SseParser {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -314,6 +323,33 @@ mod tests {
         let out = feed(&mut p, b"\ndata: next\n\n");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].data, "next");
+    }
+
+    #[test]
+    fn oversized_line_poisons_in_progress_event() {
+        // 同一事件已有 data 行，随后出现超长 data 行：整条事件必须丢弃而非发出截断帧
+        let mut p = SseParser::new();
+        assert!(
+            p.push(b"event: content_block_delta\ndata: {\"a\":1}\n")
+                .is_empty()
+        );
+        let huge = format!("data: {}\n", "x".repeat(MAX_LINE_BYTES + 1));
+        assert!(p.push(huge.as_bytes()).is_empty());
+        let out = p.push(b"\ndata: next\n\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].event, None);
+        assert_eq!(out[0].data, "next");
+
+        // 超长行跨块且无换行（no-delimiter 分支）同样毒化当前事件
+        let mut q = SseParser::new();
+        assert!(q.push(b"data: partial\n").is_empty());
+        let huge = vec![b'x'; MAX_LINE_BYTES + 1];
+        assert!(q.push(&huge).is_empty());
+        assert!(q.push(b"\n\n").is_empty());
+        let out = q.push(b"data: ok\n\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, "ok");
+        assert!(q.finish().is_none());
     }
 
     #[test]

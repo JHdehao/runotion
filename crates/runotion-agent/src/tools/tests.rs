@@ -263,6 +263,41 @@ fn update_block_preserves_kind() {
 }
 
 #[test]
+fn update_block_refreshes_updated_at_and_hlc() {
+    let store = SqliteStore::open_in_memory("t").unwrap();
+    let page = create_page(&store, "P");
+    let block_id = add_block(&store, &page, BlockKind::Paragraph, "old");
+    // 模拟从远端同步来的旧块：时间戳与 HLC 都远落后于当前
+    let mut stale = store.list_blocks(&page).unwrap().remove(0);
+    stale.updated_at = 1;
+    stale.hlc = "0000000000000001-00000000-old-device".into();
+    store.upsert_block(&stale).unwrap();
+    let retriever = HybridRetriever::default();
+    let scope = RunScope::Workspace;
+    let mut recorder = ChangesetRecorder::new();
+    let mut ctx = ToolContext {
+        store: &store,
+        retriever: &retriever,
+        scope: &scope,
+        recorder: &mut recorder,
+        allow_writes: true,
+    };
+    let args = json!({
+        "page_id": page.as_str(),
+        "block_id": block_id.as_str(),
+        "text": "new"
+    })
+    .to_string();
+    execute_tool(TOOL_UPDATE_BLOCK, &args, &mut ctx).unwrap();
+    let blocks = store.list_blocks(&page).unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].content.plain_text(), "new");
+    assert!(blocks[0].updated_at > 1);
+    assert!(blocks[0].hlc.as_str() > stale.hlc.as_str());
+    assert_ne!(blocks[0].hlc, stale.hlc);
+}
+
+#[test]
 fn create_page_records_created_and_writes_initial_blocks() {
     let store = SqliteStore::open_in_memory("t").unwrap();
     let parent = create_page(&store, "Parent");

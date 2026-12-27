@@ -30,12 +30,14 @@ impl OpenAiClient {
 }
 
 /// 构造 `/chat/completions` 请求体：
-/// `{"model","messages","stream":true,"stream_options":{"include_usage":true},"max_tokens","temperature"}`，
+/// 常规端点使用 `{"model","messages","stream":true,"stream_options":{"include_usage":true},"max_tokens","temperature"}`；
+/// 远程推理模型（o1/o3/o4/gpt-5）改用 `max_completion_tokens` 并省略 `temperature`；
 /// 有工具时加 `"tools":[{"type":"function","function":{name,description,parameters}}]` 与 `"tool_choice":"auto"`。
 /// 消息映射：Assistant 带 tool_calls 时输出 `tool_calls:[{id,type:"function",function:{name,arguments}}]`
 /// （content 为空串时输出 `null`）；Tool 消息输出 `{"role":"tool","tool_call_id","content"}`。
 pub fn build_request_body(req: &ChatRequest) -> Value {
-    build_request_body_with_options(req, false, model_looks_like_reasoning(&req.model))
+    let reasoning = model_looks_like_reasoning(&req.model);
+    build_request_body_with_options(req, false, reasoning, reasoning)
 }
 
 /// 按路由构造请求体：仅对本机/局域网/私有网（Ollama / vLLM / llama.cpp 等）发送
@@ -43,10 +45,12 @@ pub fn build_request_body(req: &ChatRequest) -> Value {
 /// 只对已知推理模型发送 `reasoning_effort`，避免 gpt-4o 等严格服务端返回 400。
 pub fn build_request_body_for_route(req: &ChatRequest, route: &ModelRoute) -> Value {
     let local = is_local_endpoint(&route.base_url);
-    let reasoning = local
-        || model_looks_like_reasoning(&route.model)
-        || model_looks_like_reasoning(&req.model);
-    build_request_body_with_options(req, local, reasoning)
+    let model_reasoning =
+        model_looks_like_reasoning(&route.model) || model_looks_like_reasoning(&req.model);
+    let reasoning = local || model_reasoning;
+    // 远程推理模型受官方 Chat Completions 参数约束；本机兼容端点仍接受常规字段。
+    let remote_reasoning = !local && model_reasoning;
+    build_request_body_with_options(req, local, reasoning, remote_reasoning)
 }
 
 fn is_local_endpoint(base_url: &str) -> bool {
@@ -113,6 +117,7 @@ fn build_request_body_with_options(
     req: &ChatRequest,
     local_endpoint: bool,
     allow_reasoning: bool,
+    remote_reasoning: bool,
 ) -> Value {
     let mut messages = Vec::with_capacity(req.messages.len());
     for msg in &req.messages {
@@ -123,9 +128,16 @@ fn build_request_body_with_options(
         "messages": messages,
         "stream": true,
         "stream_options": {"include_usage": true},
-        "max_tokens": req.max_tokens,
-        "temperature": req.temperature,
     });
+    if let Some(obj) = body.as_object_mut() {
+        if remote_reasoning {
+            // 官方 o1/o3/o4/gpt-5 拒绝 max_tokens 与非默认 temperature
+            obj.insert("max_completion_tokens".into(), json!(req.max_tokens));
+        } else {
+            obj.insert("max_tokens".into(), json!(req.max_tokens));
+            obj.insert("temperature".into(), json!(req.temperature));
+        }
+    }
     if let Some(effort) = req.reasoning_effort
         && let Some(obj) = body.as_object_mut()
     {
@@ -209,6 +221,19 @@ struct ToolCallSlot {
     index: usize,
     id: String,
     name: String,
+    /// 是否已发射 ToolCallStart（必须等 name 非空后才会启动）
+    started: bool,
+    /// name 到达前缓存的参数片段，启动时紧随 ToolCallStart 之后补发
+    pending_args: String,
+}
+
+/// `resolve` 的结果：携带是否需要发射 Start、补发的历史参数以及是否可直接发射 Args。
+#[derive(Debug)]
+struct ResolvedCall {
+    index: usize,
+    start: Option<(String, String)>,
+    pending_args: Option<String>,
+    ready: bool,
 }
 
 /// OpenAI 兼容流的工具调用身份状态：跨帧跟踪已分配的 `(index, id, name)`，
@@ -233,70 +258,127 @@ impl OpenAiStreamState {
         idx
     }
 
-    /// 返回 `(实际使用的 index, 是否应发射 ToolCallStart)`。
-    fn resolve(&mut self, raw_index: Option<usize>, id: &str, name: &str) -> (usize, bool) {
+    fn push_slot(&mut self, index: usize, id: &str, name: &str) -> ResolvedCall {
+        let started = !name.is_empty();
+        let start = started.then(|| (id.to_string(), name.to_string()));
+        self.slots.push(ToolCallSlot {
+            index,
+            id: id.to_string(),
+            name: name.to_string(),
+            started,
+            pending_args: String::new(),
+        });
+        ResolvedCall {
+            index,
+            start,
+            pending_args: None,
+            ready: started,
+        }
+    }
+
+    fn activate_slot(slot: &mut ToolCallSlot) -> ResolvedCall {
+        let start = if !slot.started && !slot.name.is_empty() {
+            slot.started = true;
+            Some((slot.id.clone(), slot.name.clone()))
+        } else {
+            None
+        };
+        let pending_args = if start.is_some() && !slot.pending_args.is_empty() {
+            Some(std::mem::take(&mut slot.pending_args))
+        } else {
+            None
+        };
+        ResolvedCall {
+            index: slot.index,
+            start,
+            pending_args,
+            ready: slot.started,
+        }
+    }
+
+    /// 解析并登记工具调用槽位。仅当 name 非空时才返回 `start`，
+    /// 未启动槽位的参数通过 `buffer_args` 暂存。
+    fn resolve(&mut self, raw_index: Option<usize>, id: &str, name: &str) -> ResolvedCall {
         if let Some(index) = raw_index {
-            if let Some(slot) = self.slots.iter_mut().find(|s| s.index == index) {
-                let new_call = (!id.is_empty() && !slot.id.is_empty() && slot.id != id)
-                    || (slot.id.is_empty()
-                        && id.is_empty()
-                        && !name.is_empty()
-                        && !slot.name.is_empty()
-                        && slot.name != name);
+            if let Some(pos) = self.slots.iter().position(|s| s.index == index) {
+                let new_call = {
+                    let slot = &self.slots[pos];
+                    (!id.is_empty() && !slot.id.is_empty() && slot.id != id)
+                        || (slot.id.is_empty()
+                            && id.is_empty()
+                            && !name.is_empty()
+                            && !slot.name.is_empty()
+                            && slot.name != name)
+                };
                 if new_call {
                     let fresh = self.next_free_index();
-                    self.slots.push(ToolCallSlot {
-                        index: fresh,
-                        id: id.to_string(),
-                        name: name.to_string(),
-                    });
-                    return (fresh, true);
+                    return self.push_slot(fresh, id, name);
                 }
+                let slot = &mut self.slots[pos];
                 if slot.id.is_empty() && !id.is_empty() {
                     slot.id = id.to_string();
                 }
                 if slot.name.is_empty() && !name.is_empty() {
                     slot.name = name.to_string();
                 }
-                return (index, false);
+                return Self::activate_slot(slot);
             }
-            if id.is_empty() && name.is_empty() {
-                // 仅参数片段且无已登记调用：交给上层容错，不登记新调用
-                return (index, false);
-            }
-            self.slots.push(ToolCallSlot {
-                index,
-                id: id.to_string(),
-                name: name.to_string(),
-            });
             self.next_index = self.next_index.max(index.saturating_add(1));
-            return (index, true);
+            if id.is_empty() && name.is_empty() {
+                // 仅参数片段且无已登记调用：先建未启动占位并缓存参数，
+                // 等真实 id/name 到达后再升级启动，避免产生匿名空名调用。
+                self.slots.push(ToolCallSlot {
+                    index,
+                    id: String::new(),
+                    name: String::new(),
+                    started: false,
+                    pending_args: String::new(),
+                });
+                return ResolvedCall {
+                    index,
+                    start: None,
+                    pending_args: None,
+                    ready: false,
+                };
+            }
+            return self.push_slot(index, id, name);
         }
 
         if !id.is_empty()
-            && let Some(slot) = self
+            && let Some(pos) = self
                 .slots
-                .iter_mut()
-                .find(|s| !s.id.is_empty() && s.id == id)
+                .iter()
+                .position(|s| !s.id.is_empty() && s.id == id)
         {
+            let slot = &mut self.slots[pos];
             if slot.name.is_empty() && !name.is_empty() {
                 slot.name = name.to_string();
             }
-            return (slot.index, false);
+            return Self::activate_slot(slot);
         }
         if !id.is_empty() || !name.is_empty() {
             let fresh = self.next_free_index();
-            self.slots.push(ToolCallSlot {
-                index: fresh,
-                id: id.to_string(),
-                name: name.to_string(),
-            });
-            return (fresh, true);
+            return self.push_slot(fresh, id, name);
         }
         if let Some(slot) = self.slots.last() {
-            (slot.index, false)
-        } else {
-            (0, false)
+            return ResolvedCall {
+                index: slot.index,
+                start: None,
+                pending_args: None,
+                ready: slot.started,
+            };
+        }
+        ResolvedCall {
+            index: 0,
+            start: None,
+            pending_args: None,
+            ready: true,
+        }
+    }
+
+    fn buffer_args(&mut self, index: usize, args: &str) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.index == index) {
+            slot.pending_args.push_str(args);
         }
     }
 }
@@ -304,8 +386,8 @@ impl OpenAiStreamState {
 /// 解析单个 `data:` 负载为增量序列。
 /// - `[DONE]` → 空 Vec；
 /// - `delta.content` 非空 → Text；`delta.reasoning_content`（或 `reasoning`）非空 → Reasoning；
-/// - `delta.tool_calls[i]`：按 `state` 分配/复用工具 index；带 `id`（或 `function.name`）且为新调用 → ToolCallStart；
-///   `function.arguments` 非空 → ToolCallArgs；同一帧既开始又带参数时先 Start 后 Args；
+/// - `delta.tool_calls[i]`：按 `state` 分配/复用工具 index；仅当 `function.name` 非空且为新调用 → ToolCallStart；
+///   `function.arguments` 非空 → ToolCallArgs（name 未到达前缓存，随 Start 之后补发）；同一帧既开始又带参数时先 Start 后 Args；
 /// - `finish_reason` 非 null → Finish；顶层 `usage` 存在 → Usage；
 /// - 顶层 `error` 对象 → `AgentError::Protocol(message)`；非法 JSON → `AgentError::Protocol`。
 pub fn parse_chunk(data: &str, state: &mut OpenAiStreamState) -> AgentResult<Vec<StreamDelta>> {
@@ -359,13 +441,18 @@ pub fn parse_chunk(data: &str, state: &mut OpenAiStreamState) -> AgentResult<Vec
                         .and_then(|f| f.get("name"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let has_identity = !id.is_empty() || !name.is_empty();
-                    let (index, start) = state.resolve(raw_index, id, name);
-                    if start && has_identity {
+                    let resolved = state.resolve(raw_index, id, name);
+                    if let Some((start_id, start_name)) = resolved.start {
                         out.push(StreamDelta::ToolCallStart {
-                            index,
-                            id: id.to_string(),
-                            name: name.to_string(),
+                            index: resolved.index,
+                            id: start_id,
+                            name: start_name,
+                        });
+                    }
+                    if let Some(pending) = resolved.pending_args {
+                        out.push(StreamDelta::ToolCallArgs {
+                            index: resolved.index,
+                            delta: pending,
                         });
                     }
                     if let Some(args) = tc
@@ -374,10 +461,14 @@ pub fn parse_chunk(data: &str, state: &mut OpenAiStreamState) -> AgentResult<Vec
                         .and_then(|v| v.as_str())
                         && !args.is_empty()
                     {
-                        out.push(StreamDelta::ToolCallArgs {
-                            index,
-                            delta: args.to_string(),
-                        });
+                        if resolved.ready {
+                            out.push(StreamDelta::ToolCallArgs {
+                                index: resolved.index,
+                                delta: args.to_string(),
+                            });
+                        } else {
+                            state.buffer_args(resolved.index, args);
+                        }
                     }
                 }
             }
@@ -516,7 +607,7 @@ fn handle_sse_payload(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::config::ModelRoute;
@@ -829,6 +920,117 @@ mod tests {
                 index: 1,
                 delta: "\"x\"}".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn remote_reasoning_route_uses_max_completion_tokens_without_temperature() {
+        let mut req = req_with(vec![ChatMessage::user("hi")], vec![]);
+        req.model = "o3-mini".into();
+        let remote_reasoning = ModelRoute {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "o3-mini".into(),
+            ..ModelRoute::default()
+        };
+        let body = build_request_body_for_route(&req, &remote_reasoning);
+        assert_eq!(body["max_completion_tokens"], 256);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+        // build_request_body 同样按模型名识别远程推理模型
+        let direct = build_request_body(&req);
+        assert_eq!(direct["max_completion_tokens"], 256);
+        assert!(direct.get("max_tokens").is_none());
+        assert!(direct.get("temperature").is_none());
+
+        // 本机兼容端点即使模型名形似推理模型也保留常规字段
+        let local_route = ModelRoute {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "o3-mini".into(),
+            ..ModelRoute::default()
+        };
+        let local_body = build_request_body_for_route(&req, &local_route);
+        assert_eq!(local_body["max_tokens"], 256);
+        assert!(local_body.get("max_completion_tokens").is_none());
+        assert!(local_body.get("temperature").is_some());
+
+        // 远程非推理模型保持原字段
+        let remote_regular = ModelRoute {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            ..ModelRoute::default()
+        };
+        let regular_req = req_with(vec![ChatMessage::user("hi")], vec![]);
+        let regular_body = build_request_body_for_route(&regular_req, &remote_regular);
+        assert_eq!(regular_body["max_tokens"], 256);
+        assert!(regular_body.get("max_completion_tokens").is_none());
+        assert!(regular_body.get("temperature").is_some());
+    }
+
+    #[test]
+    fn tool_call_start_waits_for_name_and_flushes_buffered_args() {
+        let mut state = OpenAiStreamState::new();
+        // 先到 id 与参数片段、缺 name：不得发射空 name 的 Start，参数先缓冲
+        let first = parse_chunk(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"arguments":"{\"page_id\":"}}]},"finish_reason":null}]}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(first.is_empty());
+        // name 到达后先发 Start，再按顺序补发缓存参数与本帧参数
+        let second = parse_chunk(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read_page","arguments":"\"p1\"}"}}]},"finish_reason":null}]}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            second,
+            vec![
+                StreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_a".into(),
+                    name: "read_page".into(),
+                },
+                StreamDelta::ToolCallArgs {
+                    index: 0,
+                    delta: "{\"page_id\":".into(),
+                },
+                StreamDelta::ToolCallArgs {
+                    index: 0,
+                    delta: "\"p1\"}".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn args_only_fragment_before_identity_buffers_until_real_start() {
+        let mut state = OpenAiStreamState::new();
+        // 无 id/name 的纯参数片段：不登记空名调用也不直接输出
+        let first = parse_chunk(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]},"finish_reason":null}]}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert!(first.is_empty());
+        // 真实身份到达时携带完整 id/name 启动并补发缓存参数
+        let second = parse_chunk(
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_real","function":{"name":"list_pages"}}]},"finish_reason":null}]}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(
+            second,
+            vec![
+                StreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_real".into(),
+                    name: "list_pages".into(),
+                },
+                StreamDelta::ToolCallArgs {
+                    index: 0,
+                    delta: "{}".into(),
+                },
+            ]
         );
     }
 

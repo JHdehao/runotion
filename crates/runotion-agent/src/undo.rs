@@ -302,34 +302,48 @@ fn apply_changeset(store: &dyn Store, cs: &ChangesetPayload) -> AgentResult<Vec<
 }
 
 fn compensate(store: &dyn Store, undo_stack: Vec<Compensate>) -> AgentResult<()> {
+    let mut first_err: Option<AgentError> = None;
     for action in undo_stack.into_iter().rev() {
-        match action {
-            Compensate::RestoreSnapshot {
-                page_id,
-                title,
-                blocks,
-            } => {
-                let page = store.get_page(&page_id)?;
-                if page.title != title {
-                    store.update_page(
-                        &page_id,
-                        UpdatePagePatch {
-                            title: Some(title),
-                            ..Default::default()
-                        },
-                    )?;
-                }
-                store.replace_page_blocks(&page_id, &blocks)?;
+        if let Err(err) = compensate_one(store, action)
+            && first_err.is_none()
+        {
+            // 记录首个错误但继续尝试剩余补偿，避免一次失败让其余已应用变更悬空
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn compensate_one(store: &dyn Store, action: Compensate) -> AgentResult<()> {
+    match action {
+        Compensate::RestoreSnapshot {
+            page_id,
+            title,
+            blocks,
+        } => {
+            let page = store.get_page(&page_id)?;
+            if page.title != title {
+                store.update_page(
+                    &page_id,
+                    UpdatePagePatch {
+                        title: Some(title),
+                        ..Default::default()
+                    },
+                )?;
             }
-            Compensate::Retrash(id) => {
-                if store.get_page(&id)?.trashed_at.is_none() {
-                    store.trash_page(&id)?;
-                }
+            store.replace_page_blocks(&page_id, &blocks)?;
+        }
+        Compensate::Retrash(id) => {
+            if store.get_page(&id)?.trashed_at.is_none() {
+                store.trash_page(&id)?;
             }
-            Compensate::RestorePage(id) => {
-                if store.get_page(&id)?.trashed_at.is_some() {
-                    store.restore_page(&id)?;
-                }
+        }
+        Compensate::RestorePage(id) => {
+            if store.get_page(&id)?.trashed_at.is_some() {
+                store.restore_page(&id)?;
             }
         }
     }
@@ -337,7 +351,7 @@ fn compensate(store: &dyn Store, undo_stack: Vec<Compensate>) -> AgentResult<()>
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use runotion_core::{BlockKind, CreatePageInput, PageKind, PageStyle, RichText, SqliteStore};
@@ -527,10 +541,16 @@ mod tests {
         };
         let raw = serde_json::to_string(&payload).unwrap();
         assert!(apply_tx_payload(&store, &raw, None).is_err());
-        // 失败前已改写的标题/块必须被补偿回滚
+        // 失败前已改写的标题/块必须被补偿回滚（写入时存储层会刷新 updated_at/hlc，不比较这两个字段）
         let after = store.get_page(&a).unwrap();
         assert_eq!(after.title, "A");
-        assert_eq!(store.list_blocks(&a).unwrap(), vec![old]);
+        let restored = store.list_blocks(&a).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, old.id);
+        assert_eq!(restored[0].page_id, old.page_id);
+        assert_eq!(restored[0].kind, old.kind);
+        assert_eq!(restored[0].content, old.content);
+        assert_eq!(restored[0].position, old.position);
     }
 
     #[test]
@@ -550,6 +570,24 @@ mod tests {
         let err = apply_tx_payload(&store, r#"{"changeset_version":1}"#, None).unwrap_err();
         let message = err.to_string();
         assert!(!message.contains("expected a sequence"), "{message}");
+    }
+
+    #[test]
+    fn compensate_continues_after_first_failure() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let trashed = page(&store, "T");
+        store.trash_page(&trashed).unwrap();
+        // 逆序执行：先尝试恢复不存在的页面快照（失败），仍须继续把 T 恢复为活跃页
+        let stack = vec![
+            Compensate::RestorePage(trashed.clone()),
+            Compensate::RestoreSnapshot {
+                page_id: Id::new(),
+                title: "missing".into(),
+                blocks: Vec::new(),
+            },
+        ];
+        assert!(compensate(&store, stack).is_err());
+        assert!(store.get_page(&trashed).unwrap().trashed_at.is_none());
     }
 
     #[test]

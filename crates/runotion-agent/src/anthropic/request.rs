@@ -17,7 +17,9 @@ fn effective_thinking_budget(req: &ChatRequest) -> Option<u32> {
     }) {
         return None;
     }
-    let budget = budget.min(req.max_tokens.saturating_sub(1));
+    // Anthropic 将 thinking tokens 计入 max_tokens；为正文/工具调用预留一半空间，
+    // 避免思考耗尽预算后立刻触发 stop_reason = max_tokens 而没有任何可见输出。
+    let budget = budget.min(req.max_tokens / 2);
     (budget >= ANTHROPIC_MIN_THINKING_BUDGET).then_some(budget)
 }
 

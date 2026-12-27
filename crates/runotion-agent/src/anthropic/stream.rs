@@ -162,12 +162,18 @@ pub fn parse_event(
                         if let Some(partial) = delta.get("partial_json").and_then(|v| v.as_str())
                             && !partial.is_empty()
                         {
-                            let tool_index = state
+                            // block_index 是全部内容块的序号，而非工具序号；
+                            // 缺失 tool_use 映射属于协议异常，不能用 block_index 猜测以免污染其他工具调用。
+                            let Some(tool_index) = state
                                 .tool_blocks
                                 .iter()
                                 .find(|(bi, _)| *bi == block_index)
                                 .map(|(_, ti)| *ti)
-                                .unwrap_or(block_index);
+                            else {
+                                return Err(AgentError::Protocol(format!(
+                                    "input_json_delta for unknown tool block index {block_index}"
+                                )));
+                            };
                             out.push(StreamDelta::ToolCallArgs {
                                 index: tool_index,
                                 delta: partial.to_string(),

@@ -147,6 +147,8 @@ struct PendingCall {
     wire_id: ToolCallId,
     name: String,
     arguments: String,
+    /// 是否为由参数片段提前合成的占位调用（真实 ToolCallStart 迟到时可升级）
+    placeholder: bool,
 }
 
 /// 单轮流式累积
@@ -188,7 +190,45 @@ impl RoundAcc {
             }
             StreamDelta::ToolCallStart { index, id, name } => {
                 self.close_thinking(emit);
-                if self.calls.iter().any(|c| c.index == index) {
+                if let Some(existing) = self.calls.iter_mut().find(|c| c.index == index) {
+                    // 迟到/补全的真实 Start：仅为占位或身份不完整的调用补齐 id/name/wire_id，
+                    // 已完整启动过的调用不重复发射。
+                    let incomplete =
+                        existing.placeholder || existing.name.is_empty() || existing.id.is_empty();
+                    if !incomplete || (id.is_empty() && name.is_empty()) {
+                        return;
+                    }
+                    let placeholder = existing.placeholder;
+                    let mut wire_changed = false;
+                    if !id.is_empty()
+                        && (placeholder || existing.id.is_empty())
+                        && existing.id != id
+                    {
+                        existing.id = id;
+                        existing.wire_id = events::tool_call_id(&existing.id);
+                        wire_changed = true;
+                    }
+                    if !name.is_empty() && (placeholder || existing.name.is_empty()) {
+                        existing.name = name;
+                    }
+                    if existing.name.is_empty() {
+                        // 仅补齐了 id，等 name 到达后再发射真实 Start
+                        return;
+                    }
+                    existing.placeholder = false;
+                    let wire_id = existing.wire_id.clone();
+                    let call_name = existing.name.clone();
+                    let replay_args = wire_changed && !existing.arguments.is_empty();
+                    let accumulated = existing.arguments.clone();
+                    emit(events::tool_start_id(
+                        &wire_id,
+                        &call_name,
+                        self.message_id.as_ref(),
+                    ));
+                    if replay_args {
+                        // wire_id 变更后补发已累积参数，保证 UI 侧新 ID 的参数完整
+                        emit(events::tool_args_id(&wire_id, accumulated));
+                    }
                     return;
                 }
                 let id = if id.is_empty() {
@@ -208,18 +248,27 @@ impl RoundAcc {
                     wire_id,
                     name,
                     arguments: String::new(),
+                    placeholder: false,
                 });
             }
             StreamDelta::ToolCallArgs { index, delta } => {
                 if !self.calls.iter().any(|c| c.index == index) {
-                    self.on_delta(
-                        StreamDelta::ToolCallStart {
-                            index,
-                            id: String::new(),
-                            name: String::new(),
-                        },
-                        emit,
-                    );
+                    self.close_thinking(emit);
+                    let id = format!("call_{}", Id::new().as_str());
+                    let wire_id = events::tool_call_id(&id);
+                    emit(events::tool_start_id(
+                        &wire_id,
+                        "",
+                        self.message_id.as_ref(),
+                    ));
+                    self.calls.push(PendingCall {
+                        index,
+                        id,
+                        wire_id,
+                        name: String::new(),
+                        arguments: String::new(),
+                        placeholder: true,
+                    });
                 }
                 if let Some(c) = self.calls.iter_mut().find(|c| c.index == index) {
                     emit(events::tool_args_id(&c.wire_id, delta.clone()));
@@ -498,7 +547,7 @@ impl AgentEngine {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::llm::ScriptedLlm;
@@ -768,6 +817,69 @@ mod tests {
                 score: 1.0,
             }])
         }
+    }
+
+    #[test]
+    fn late_real_tool_call_start_upgrades_placeholder() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            vec![
+                StreamDelta::ToolCallArgs {
+                    index: 0,
+                    delta: "{}".into(),
+                },
+                StreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_real".into(),
+                    name: "list_pages".into(),
+                },
+                StreamDelta::Finish {
+                    reason: "tool_calls".into(),
+                },
+            ],
+            vec![
+                StreamDelta::Text("ok".into()),
+                StreamDelta::Finish {
+                    reason: "stop".into(),
+                },
+            ],
+        ]));
+        let engine =
+            AgentEngine::with_parts(llm.clone(), Arc::new(NoRetriever), ModelRoute::default());
+        let mut evs = Vec::new();
+        engine
+            .run(
+                &store,
+                input("列出页面", RunScope::Workspace),
+                &CancelToken::new(),
+                &mut |e| evs.push(e),
+            )
+            .unwrap();
+        let reqs = llm.requests();
+        let assistant = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == crate::llm::ChatRole::Assistant)
+            .expect("assistant message");
+        assert_eq!(assistant.tool_calls.len(), 1);
+        assert_eq!(assistant.tool_calls[0].id, "call_real");
+        assert_eq!(assistant.tool_calls[0].name, "list_pages");
+        assert_eq!(assistant.tool_calls[0].arguments, "{}");
+        let tool_msg = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == crate::llm::ChatRole::Tool)
+            .expect("tool result message");
+        assert!(
+            tool_msg.content.contains("\"pages\""),
+            "{}",
+            tool_msg.content
+        );
+        assert!(!tool_msg.content.contains("unknown tool"));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            Event::ToolCallStart(start) if start.tool_call_name == "list_pages"
+        )));
     }
 
     #[test]

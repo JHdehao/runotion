@@ -20,8 +20,8 @@ fn req_with(messages: Vec<ChatMessage>, tools: Vec<ToolSpec>) -> ChatRequest {
 fn thinking_budget_is_clamped_and_temperature_is_omitted() {
     let cases = [
         (crate::config::ReasoningEffort::Low, 1024_u64),
-        (crate::config::ReasoningEffort::Medium, 4095),
-        (crate::config::ReasoningEffort::High, 4095),
+        (crate::config::ReasoningEffort::Medium, 2048),
+        (crate::config::ReasoningEffort::High, 2048),
     ];
     for (effort, expected) in cases {
         let mut req = req_with(vec![ChatMessage::user("hi")], vec![]);
@@ -30,7 +30,10 @@ fn thinking_budget_is_clamped_and_temperature_is_omitted() {
         let body = build_request_body(&req);
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["thinking"]["budget_tokens"], expected);
-        assert!(body["thinking"]["budget_tokens"].as_u64().unwrap() < 4096);
+        let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!(budget < 4096);
+        // 必须为可见回答预留真实空间（至少一半 max_tokens）
+        assert!(budget <= 4096 / 2);
         assert!(body.get("temperature").is_none());
     }
 
@@ -459,4 +462,26 @@ fn parse_error_event_returns_protocol_error() {
     assert!(matches!(err, AgentError::Protocol(m) if m == "Overloaded"));
     let invalid = parse_event("content_block_delta", "{bad", &mut state).unwrap_err();
     assert!(matches!(invalid, AgentError::Protocol(_)));
+}
+
+#[test]
+fn input_json_delta_without_tool_block_mapping_is_protocol_error() {
+    let mut state = AnthropicStreamState::default();
+    // block 0 是文本块，工具 content_block_start 缺失时不能把参数路由到 tool index 0
+    assert!(
+        parse_event(
+            "content_block_start",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            &mut state,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let err = parse_event(
+        "content_block_delta",
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}"#,
+        &mut state,
+    )
+    .unwrap_err();
+    assert!(matches!(err, AgentError::Protocol(m) if m.contains("unknown tool block")));
 }

@@ -8,8 +8,8 @@ use super::schema::{
 use crate::error::{AgentError, AgentResult};
 use crate::retrieval::Citation;
 use runotion_core::{
-    Block, BlockKind, CoreError, CreatePageInput, Id, Page, PageKind, PageStyle, RichText, Store,
-    UpdatePagePatch,
+    Block, BlockKind, CoreError, CreatePageInput, Hlc, Id, Page, PageKind, PageStyle, RichText,
+    Store, UpdatePagePatch, now_ms,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -108,6 +108,16 @@ fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// 刷新块的更新时间与 HLC：HLC 基于旧值推进，保证严格大于旧 HLC（远端 LWW 可应用且 UI 时间戳更新）。
+fn stamp_block_update(block: &mut Block) {
+    let now = now_ms();
+    block.updated_at = now;
+    block.hlc = match Hlc::from_lex_string(&block.hlc) {
+        Some(mut clock) => clock.tick(now).to_lex_string(),
+        None => Hlc::new("runotion-agent").to_lex_string(),
+    };
+}
+
 /// 执行一次工具调用。
 ///
 /// 实现要求（CC）：
@@ -121,7 +131,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// - 所有写工具：校验 page 存在且未进回收站、block 属于该 page，然后先 `ctx.recorder.touch_page` 再写库，
 ///   并 `ctx.recorder.note(...)` 记录中文动作描述（如「在《标题》追加 3 个块」）；
 /// - `append_blocks`：按顺序逐个 `store.create_block`，后一个插在前一个之后；content = `{"created_block_ids":[...]}`；
-/// - `update_block`：保留 kind，替换 `content = RichText::from_plain(text)`，经 `store.upsert_block`；
+/// - `update_block`：保留 kind，替换 `content = RichText::from_plain(text)` 并刷新 `updated_at`/HLC，经 `store.upsert_block`；
 /// - `delete_block`：`store.delete_block`；
 /// - `create_page`：`store.create_page`（kind Page，parent 可选），`ctx.recorder.record_created`，再依次创建初始块；
 ///   content = `{"page_id": "...", "created_block_ids":[...]}`；
@@ -294,6 +304,7 @@ pub fn execute_tool(
             let mut block = require_block(ctx.store, &page.id, &args.block_id)?;
             ctx.recorder.touch_page(ctx.store, &page.id)?;
             block.content = RichText::from_plain(&args.text);
+            stamp_block_update(&mut block);
             let saved = ctx.store.upsert_block(&block)?;
             ctx.recorder.note(format!(
                 "更新《{}》中的 {} 块",
