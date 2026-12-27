@@ -1,16 +1,15 @@
 use super::*;
 
 #[test]
-fn open_file_with_invalid_path_reports_fallback_toast() {
-    let st = AppState::open_file("/dev/null/runotion-m3-invalid.db");
-    assert!(!st.pages.is_empty());
-    let toast = st.status_toast.as_deref().unwrap_or_default();
-    assert!(toast.contains("无法打开本地数据库"), "toast was: {toast}");
+fn open_file_with_invalid_path_returns_error() {
+    // 真库打开失败必须报错拒绝启动，不能静默回退到易失内存库吞掉用户编辑
+    let res = AppState::open_file("/dev/null/runotion-m3-invalid.db");
+    assert!(res.is_err());
 }
 
 #[test]
 fn refresh_after_external_write_keeps_dirty_edits_and_updates_clean_blocks() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let page_id = st.active_page_id.clone().unwrap();
     let b0 = st.active_blocks[0].id.clone();
     st.insert_block_after(Some(&b0), BlockKind::Paragraph, "待外部更新");

@@ -128,6 +128,8 @@ pub struct AppState {
     pub trash_confirm_id: Option<Id>,
     pub history_open: bool,
     pub recent_tx_records: Vec<(runotion_core::TxRecord, bool)>,
+    /// 已确认永久不可应用的撤销/重做事务 ID（本会话内跳过，避免坏载荷卡死栈顶）
+    pub discarded_tx_ids: HashSet<Id>,
     pub palette_open: bool,
     pub palette_query: TextEdit,
     pub palette_hits: Vec<SearchHit>,
@@ -287,12 +289,36 @@ impl AppState {
             .or_else(|| self.pages.first().map(|p| p.id.clone()));
         if let Some(pid) = target {
             self.load_page_view(&pid);
+        } else {
+            // 最后一个页面也被外部移除：清理残留编辑状态并回退主页，避免继续持有已不存在页面
+            self.active_page_id = None;
+            self.title_edit = TextEdit::new("");
+            self.active_blocks.clear();
+            self.block_edits.clear();
+            self.image_path_edits.clear();
+            self.table_cell_edits.clear();
+            self.focused_block_id = None;
+            self.active_backlinks.clear();
+            self.nav_view = NavView::Home;
+            if let Some(tid) = self
+                .tabs
+                .iter()
+                .find(|t| t.target == TabTarget::Home)
+                .map(|t| t.id.clone())
+            {
+                self.active_tab_id = Some(tid);
+                self.apply_tab_target(TabTarget::Home, true);
+            } else {
+                self.open_in_new_tab(TabTarget::Home);
+            }
         }
     }
 
     /// MCP 等外部写入后的轻量刷新：保留当前导航视图、焦点/光标、编辑缓冲与各类弹出菜单，
     /// 仅重载侧栏与当前页块内容（用户脏输入优先保留），避免把正在输入的用户打断。
     pub fn refresh_after_external_write(&mut self) {
+        // 记录刷新前标题，用于判断标题输入框是否干净（未改动）以便跟随外部更新
+        let old_title = self.active_page().map(|p| p.title.clone());
         self.reload_sidebar();
         let Some(pid) = self
             .active_page_id
@@ -324,10 +350,16 @@ impl AppState {
             self.rebuild_inline_db_cache();
             return;
         }
-        if !self.title_edit.focused
-            && let Ok(page) = self.store.get_page(&pid)
-        {
-            self.title_edit = TextEdit::new(&page.title);
+        if let Ok(page) = self.store.get_page(&pid) {
+            let clean = old_title.as_deref() == Some(self.title_edit.text.as_str());
+            if clean && page.title != self.title_edit.text {
+                let was_focused = self.title_edit.focused;
+                let caret = self.title_edit.range().0;
+                self.title_edit = TextEdit::new(&page.title);
+                self.title_edit.focused = was_focused;
+                let end = self.title_edit.text.len();
+                self.title_edit.set_caret(caret.min(end));
+            }
         }
         let Ok(blocks) = self.store.list_blocks(&pid) else {
             return;
@@ -350,12 +382,53 @@ impl AppState {
                     .map(block_editable_text)
                     .unwrap_or_default();
                 let mut edit = existing.clone();
-                // 用户未改动的编辑缓冲跟随外部新内容刷新；脏输入保持原样
+                // 用户未改动的编辑缓冲（即使当前聚焦）也跟随外部新内容刷新；脏输入保持原样
                 if edit.text == old_text {
                     let new_text = block_editable_text(b);
-                    if new_text != old_text && !edit.focused {
+                    if new_text != old_text {
+                        let was_focused = edit.focused;
+                        let caret = edit.range().0;
                         edit = TextEdit::new(&new_text);
                         edit.set_single_line(false);
+                        edit.focused = was_focused;
+                        let end = edit.text.len();
+                        edit.set_caret(caret.min(end));
+                    }
+                }
+                // 已存在的 SimpleTable 块也要刷新单元格编辑缓冲（此前 continue 会跳过导致外部改动不可见）
+                if let BlockKind::SimpleTable { rows, .. } = &b.kind {
+                    let old_rows = old_by_id.get(&b.id).and_then(|old| match &old.kind {
+                        BlockKind::SimpleTable { rows, .. } => Some(rows.as_slice()),
+                        _ => None,
+                    });
+                    let valid: HashSet<(usize, usize)> = rows
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(r, row)| (0..row.len()).map(move |c| (r, c)))
+                        .collect();
+                    self.table_cell_edits
+                        .retain(|(bid, r, c), _| bid != &b.id || valid.contains(&(*r, *c)));
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        for (c_idx, cell) in row.iter().enumerate() {
+                            let old_cell = old_rows
+                                .and_then(|rs| rs.get(r_idx))
+                                .and_then(|r| r.get(c_idx))
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let key = (b.id.clone(), r_idx, c_idx);
+                            match self.table_cell_edits.get_mut(&key) {
+                                Some(te) => {
+                                    if !te.focused && te.text == old_cell && te.text != *cell {
+                                        te.text = cell.clone();
+                                    }
+                                }
+                                None => {
+                                    let mut te = TextEdit::new(cell);
+                                    te.set_single_line(true);
+                                    self.table_cell_edits.insert(key, te);
+                                }
+                            }
+                        }
                     }
                 }
                 next_edits.insert(b.id.clone(), edit);

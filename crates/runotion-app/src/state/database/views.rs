@@ -205,26 +205,25 @@ impl AppState {
                 } else {
                     SortDirection::Desc
                 };
-                if let Some(rule) = sorts.iter_mut().find(|s| s.property_id == pid) {
-                    rule.direction = direction;
-                } else {
-                    sorts.insert(
-                        0,
-                        SortRule {
-                            property_id: pid,
-                            direction,
-                        },
-                    );
-                }
+                // 选中的排序属性提升为主排序规则，避免多规则顺序与工具栏状态不一致
+                sorts.retain(|s| s.property_id != pid);
+                sorts.insert(
+                    0,
+                    SortRule {
+                        property_id: pid,
+                        direction,
+                    },
+                );
             }
             (None, Some(pid)) => sorts.retain(|s| s.property_id != pid),
             _ => {}
         }
         view.config.sorts = sorts;
-        if view.config == old_config {
-            return;
+        if view.config != old_config {
+            self.finish_save_db_view(view);
         }
-        self.finish_save_db_view(view);
+        // 清除/切换后按实际生效的首条排序规则回填工具栏，避免内存态与查询态漂移
+        self.sync_db_toolbar_from_active_view();
     }
 
     pub fn cycle_db_filter(&mut self) {
@@ -363,10 +362,9 @@ impl AppState {
         let configured = self
             .active_db_view()
             .and_then(|v| v.config.group_by_property_id.as_ref());
-        if let Some(gid) = configured
-            && let Some(p) = qr.properties.iter().find(|p| &p.id == gid)
-        {
-            return Some(p.clone());
+        if let Some(gid) = configured {
+            // 显式分组属性已失效时与 build_groups 的单一「全部」分组保持一致，绝不回退到无关属性
+            return qr.properties.iter().find(|p| &p.id == gid).cloned();
         }
         qr.properties
             .iter()
@@ -418,26 +416,49 @@ impl AppState {
         let configured_gid = self
             .active_db_view()
             .and_then(|v| v.config.group_by_property_id.as_ref());
-        let Some(sp) = configured_gid
-            .and_then(|gid| props.iter().find(|p| &p.id == gid))
-            .or_else(|| {
-                props
-                    .iter()
-                    .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
-            })
-        else {
+        let sp = match configured_gid {
+            Some(gid) => props.iter().find(|p| &p.id == gid),
+            None => props
+                .iter()
+                .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select)),
+        };
+        let Some(sp) = sp else {
             return false;
         };
         let is_ungrouped = is_ungrouped_group_key(group_key);
         let next_val = if is_ungrouped {
             PropertyValue::Empty
-        } else if sp.prop_type == PropertyType::Status {
-            PropertyValue::Status {
-                value: group_key.to_string(),
-            }
         } else {
-            PropertyValue::Select {
-                value: group_key.to_string(),
+            match sp.prop_type {
+                PropertyType::Status => PropertyValue::Status {
+                    value: group_key.to_string(),
+                },
+                PropertyType::Select => PropertyValue::Select {
+                    value: group_key.to_string(),
+                },
+                PropertyType::Checkbox => match group_key {
+                    "已完成" | "Checked" | "Done" | "true" => {
+                        PropertyValue::Checkbox { value: true }
+                    }
+                    "未完成" | "Unchecked" | "Todo" | "false" => {
+                        PropertyValue::Checkbox { value: false }
+                    }
+                    _ => return false,
+                },
+                PropertyType::Text => PropertyValue::Text {
+                    value: group_key.to_string(),
+                },
+                PropertyType::Number => {
+                    let Ok(value) = group_key.trim().parse::<f64>() else {
+                        return false;
+                    };
+                    if !value.is_finite() {
+                        return false;
+                    }
+                    PropertyValue::Number { value }
+                }
+                // 其它类型（日期/多选/公式等）分组键无法无损还原为目标值类型，拒绝写入避免污染单元格
+                _ => return false,
             }
         };
         if self.store.set_row_value(row_id, &sp.id, &next_val).is_ok() {

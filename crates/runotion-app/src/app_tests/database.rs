@@ -6,7 +6,7 @@ use runotion_core::Store;
 
 #[test]
 fn database_5_views_peek_and_ai_autofill() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
     assert_eq!(st.db_views.len(), 5);
@@ -16,7 +16,7 @@ fn database_5_views_peek_and_ai_autofill() {
     for (vid, vt) in view_ids {
         st.select_db_view(&vid);
         let mut rt = Runtime::new(
-            AppState::new_in_memory(),
+            AppState::new_in_memory().unwrap(),
             view::root_view,
             (1280.0, 860.0),
             Env::new(false, 1.0),
@@ -75,7 +75,7 @@ fn database_5_views_peek_and_ai_autofill() {
 fn database_board_drag_filter_sort_persistence_and_col_type_cycle() {
     use runotion_core::{DbViewType, PropertyType, PropertyValue};
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
 
@@ -173,7 +173,7 @@ fn database_board_drag_filter_sort_persistence_and_col_type_cycle() {
 fn database_view_management_and_arbitrary_column_sort_persist() {
     use runotion_core::DbViewType;
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let orig_views = st.db_views.len();
 
@@ -210,7 +210,7 @@ fn database_view_management_and_arbitrary_column_sort_persist() {
 fn database_board_group_switch_calendar_quick_add_and_csv_export() {
     use runotion_core::{DbViewType, Id, PropertyType, PropertyValue};
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
 

@@ -5,7 +5,7 @@
 //! - Linux：原生 freedesktop Secret Service（`secret-tool`，经 stdin 传入密钥不入命令行参数）
 //! - Windows：原生 Windows DPAPI（`ProtectedData` CurrentUser 作用域加密文件）
 //! - iOS / Android / 无桌面钥匙串环境：自动优雅回退到本地应用私有 SQLite，并在 UI 中明确提示。
-//! - 测试环境（`cfg(test)` 或 `RUNOTION_KEYCHAIN_BACKEND=memory`）：隔离进程内内存存储，不污染宿主真实钥匙串。
+//! - 测试环境（仅 `cfg(test)`，可用 `RUNOTION_KEYCHAIN_BACKEND=memory` 覆盖）：隔离进程内内存存储，不污染宿主真实钥匙串。
 
 use crate::ai_bridge::PREF_AI_ROUTE;
 use crate::i18n::Locale;
@@ -235,6 +235,8 @@ pub fn clear_test_vault() {
 
 /// 探测当前平台可用的系统钥匙串后端
 pub fn active_backend_kind() -> KeychainBackendKind {
+    // 仅测试构建允许环境变量覆盖，生产二进制不能被继承的环境变量强制降级到内存/明文回退
+    #[cfg(test)]
     if let Ok(override_kind) = std::env::var("RUNOTION_KEYCHAIN_BACKEND") {
         match override_kind.trim().to_ascii_lowercase().as_str() {
             "memory" | "test" => return KeychainBackendKind::MemoryTest,
@@ -243,11 +245,12 @@ pub fn active_backend_kind() -> KeychainBackendKind {
         }
     }
 
-    if cfg!(test) {
-        return KeychainBackendKind::MemoryTest;
+    #[cfg(test)]
+    {
+        KeychainBackendKind::MemoryTest
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(test), target_os = "macos"))]
     {
         if std::path::Path::new("/usr/bin/security").exists() {
             KeychainBackendKind::MacOsKeychain
@@ -256,7 +259,7 @@ pub fn active_backend_kind() -> KeychainBackendKind {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(not(test), target_os = "linux"))]
     {
         let has_session = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
             || std::env::var_os("XDG_RUNTIME_DIR").is_some();
@@ -267,7 +270,7 @@ pub fn active_backend_kind() -> KeychainBackendKind {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(not(test), target_os = "windows"))]
     {
         if command_exists("powershell") || command_exists("pwsh") {
             KeychainBackendKind::WindowsDpapi
@@ -276,13 +279,14 @@ pub fn active_backend_kind() -> KeychainBackendKind {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(all(not(test), not(any(target_os = "macos", target_os = "linux", target_os = "windows"))))]
     {
         KeychainBackendKind::Unavailable
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg_attr(test, allow(dead_code))]
 fn command_exists(bin: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
@@ -644,37 +648,79 @@ pub fn persist_route_with_keychain(
         }
     };
     let mut outcome = match route.api_key.as_deref().filter(|k| !k.is_empty()) {
-        Some(secret) => match store_secret(KEYCHAIN_ACCOUNT_AI_API_KEY, secret) {
-            Ok(backend) => {
-                sanitized.api_key = None;
-                match serde_json::to_string(&sanitized) {
-                    Ok(json) => set_pref(PREF_AI_ROUTE, &json, &mut error),
-                    Err(e) => record_persist_error(&mut error, format!("序列化模型路由失败：{e}")),
+        Some(secret) => {
+            let previous_secret = load_secret(KEYCHAIN_ACCOUNT_AI_API_KEY).ok().flatten();
+            match store_secret(KEYCHAIN_ACCOUNT_AI_API_KEY, secret) {
+                Ok(backend) => {
+                    // 先写端点元数据并确认成功，失败则回滚密钥槽位，避免新密钥挂在旧端点名下被跨厂商读取
+                    if let Err(e) = set_stored_key_endpoint(store, &endpoint) {
+                        let rollback_err = match previous_secret {
+                            Some(prev) => store_secret(KEYCHAIN_ACCOUNT_AI_API_KEY, &prev)
+                                .err()
+                                .map(|re| format!("恢复旧密钥失败：{re}")),
+                            None => delete_secret(KEYCHAIN_ACCOUNT_AI_API_KEY)
+                                .err()
+                                .map(|de| format!("清除新密钥失败：{de}")),
+                        };
+                        if rollback_err.is_some() {
+                            let _ = delete_secret(KEYCHAIN_ACCOUNT_AI_API_KEY);
+                        }
+                        let suffix = rollback_err
+                            .map(|r| format!("；{r}"))
+                            .unwrap_or_default();
+                        record_persist_error(&mut error, format!("{e}{suffix}"));
+                        KeychainPersistOutcome {
+                            stored_in_keychain: false,
+                            backend,
+                            error: None,
+                        }
+                    } else {
+                        sanitized.api_key = None;
+                        match serde_json::to_string(&sanitized) {
+                            Ok(json) => set_pref(PREF_AI_ROUTE, &json, &mut error),
+                            Err(e) => {
+                                record_persist_error(&mut error, format!("序列化模型路由失败：{e}"))
+                            }
+                        }
+                        set_pref(PREF_AI_KEY_IN_KEYCHAIN, "true", &mut error);
+                        KeychainPersistOutcome {
+                            stored_in_keychain: true,
+                            backend,
+                            error: None,
+                        }
+                    }
                 }
-                set_pref(PREF_AI_KEY_IN_KEYCHAIN, "true", &mut error);
-                if let Err(e) = set_stored_key_endpoint(store, &endpoint) {
-                    record_persist_error(&mut error, e);
-                }
-                KeychainPersistOutcome {
-                    stored_in_keychain: true,
-                    backend,
-                    error: None,
+                Err(kc_err) => {
+                    let backend_kind = active_backend_kind();
+                    if backend_kind == KeychainBackendKind::Unavailable {
+                        // 系统钥匙串确实不可用（例如无桌面环境的无头会话），安全回退本地 SQLite
+                        match serde_json::to_string(route) {
+                            Ok(json) => set_pref(PREF_AI_ROUTE, &json, &mut error),
+                            Err(e) => {
+                                record_persist_error(&mut error, format!("序列化模型路由失败：{e}"))
+                            }
+                        }
+                        set_pref(PREF_AI_KEY_IN_KEYCHAIN, "false", &mut error);
+                        KeychainPersistOutcome {
+                            stored_in_keychain: false,
+                            backend: KeychainBackendKind::Unavailable,
+                            error: None,
+                        }
+                    } else {
+                        // 钥匙串存在但写入失败（锁定 / 权限拒绝 / 子进程异常）：不静默降级为明文落盘
+                        record_persist_error(
+                            &mut error,
+                            format!("写入系统钥匙串失败：{kc_err}"),
+                        );
+                        KeychainPersistOutcome {
+                            stored_in_keychain: false,
+                            backend: backend_kind,
+                            error: None,
+                        }
+                    }
                 }
             }
-            Err(_kc_err) => {
-                // 系统钥匙串不可用（例如无桌面环境的无头会话），优雅回落本地 SQLite
-                match serde_json::to_string(route) {
-                    Ok(json) => set_pref(PREF_AI_ROUTE, &json, &mut error),
-                    Err(e) => record_persist_error(&mut error, format!("序列化模型路由失败：{e}")),
-                }
-                set_pref(PREF_AI_KEY_IN_KEYCHAIN, "false", &mut error);
-                KeychainPersistOutcome {
-                    stored_in_keychain: false,
-                    backend: KeychainBackendKind::Unavailable,
-                    error: None,
-                }
-            }
-        },
+        }
         None => {
             // 若钥匙串中密钥属于其它端点（如切到 local-llm 或切换厂商），保留旧密钥而不误删；
             // 仅当用户在当前所属端点显式清空密钥时才删除
@@ -717,16 +763,19 @@ pub fn load_route_with_keychain(store: &SqliteStore) -> Option<(ModelRoute, bool
         .unwrap_or(false);
 
     if let Some(legacy_plain) = route.api_key.as_deref().filter(|k| !k.is_empty()) {
-        // 旧版明文迁移：尝试迁入系统钥匙串并清掉 SQLite 明文
+        // 旧版明文迁移：先写密钥与端点元数据成功后再清掉 SQLite 明文，避免元数据失败时丢密钥
         if store_secret(KEYCHAIN_ACCOUNT_AI_API_KEY, legacy_plain).is_ok() {
-            let mut stripped = route.clone();
-            stripped.api_key = None;
-            if let Ok(json) = serde_json::to_string(&stripped) {
-                let _ = store.set_pref(PREF_AI_ROUTE, &json);
+            if set_stored_key_endpoint(store, &route_key_endpoint(&route)).is_ok() {
+                let mut stripped = route.clone();
+                stripped.api_key = None;
+                if let Ok(json) = serde_json::to_string(&stripped) {
+                    let _ = store.set_pref(PREF_AI_ROUTE, &json);
+                }
+                let _ = store.set_pref(PREF_AI_KEY_IN_KEYCHAIN, "true");
+                return Some((route, true));
             }
-            let _ = store.set_pref(PREF_AI_KEY_IN_KEYCHAIN, "true");
-            let _ = set_stored_key_endpoint(store, &route_key_endpoint(&route));
-            return Some((route, true));
+            // 端点元数据写入失败：保留明文路由以便下次启动重试迁移，不谎称已安全存储
+            return Some((route, false));
         }
         return Some((route, false));
     }

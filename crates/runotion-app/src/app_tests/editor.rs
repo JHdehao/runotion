@@ -17,7 +17,7 @@ fn templates_import_and_sync_ui_e2e() {
     )
     .unwrap();
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     // Markdown 导入
     st.import_md_edit = rune::TextEdit::new("# 端到端导入页\n\n- [ ] 检查同步");
     st.run_import_from_markdown();
@@ -48,7 +48,7 @@ fn templates_import_and_sync_ui_e2e() {
 #[test]
 fn image_block_insert_decode_resize_caption_and_render() {
     use runotion_core::{BlockKind, Id};
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let first_id = st.active_blocks[0].id.clone();
 
     // 1) 通过 `/` 斜杠命令插入空图片块并验收占位卡渲染
@@ -116,7 +116,7 @@ fn image_block_insert_decode_resize_caption_and_render() {
 #[test]
 fn drag_reorder_blocks_with_indicator_and_undo() {
     use runotion_core::{BlockKind, Id};
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.create_new_page(None);
     let b1 = st.active_blocks[0].id.clone();
     st.insert_block_after(Some(&b1), BlockKind::Paragraph, "第二段");
@@ -165,7 +165,7 @@ fn drag_reorder_blocks_with_indicator_and_undo() {
 #[test]
 fn markdown_workspace_folder_export_and_settings_buttons() {
     use runotion_core::Id;
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let tmp_parent = std::env::temp_dir().join(format!("runotion-md-exp-{}", Id::new()));
     std::fs::create_dir_all(&tmp_parent).unwrap();
 
@@ -190,7 +190,7 @@ fn sidebar_page_drag_wikilinks_backlinks_and_rich_blocks() {
     use crate::state::drag_reorder::PageDropZone;
     use runotion_core::BlockKind;
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     // 1) 创建两个新页面，测试侧边栏拖拽嵌套与防环
     st.create_new_page(None);
     let p_alpha = st.active_page_id.clone().unwrap();
@@ -272,7 +272,7 @@ fn sidebar_page_drag_wikilinks_backlinks_and_rich_blocks() {
 fn inline_format_file_attachment_custom_cover_and_columns_e2e() {
     use runotion_core::{BlockKind, Id, PageCover};
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.create_new_page(None);
     let b0 = st.active_blocks[0].id.clone();
 
@@ -349,7 +349,7 @@ fn inline_format_file_attachment_custom_cover_and_columns_e2e() {
 fn single_page_markdown_export_and_history_rollback_panel() {
     use runotion_core::{BlockKind, Id};
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.create_new_page(None);
     st.title_edit = rune::TextEdit::new("第6批单页导出");
     let b0 = st.active_blocks[0].id.clone();
@@ -400,7 +400,7 @@ fn single_page_markdown_export_and_history_rollback_panel() {
 fn toc_outline_markdown_paste_split_and_mobile_sheet_parity() {
     use runotion_core::BlockKind;
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.create_new_page(None);
     let b0 = st.active_blocks[0].id.clone();
 
@@ -451,7 +451,7 @@ fn toc_outline_markdown_paste_split_and_mobile_sheet_parity() {
     assert_eq!(rt.state.focused_block_id.as_ref(), Some(&h2_id));
 
     // 3) 移动端 `•••` 底部抽屉同步渲染复制/导出单页 Markdown 与版本历史入口
-    let mut mob_st = AppState::new_in_memory();
+    let mut mob_st = AppState::new_in_memory().unwrap();
     mob_st.nav_view = NavView::Page;
     mob_st.style_popover_open = true;
     let mut mob_rt = Runtime::new(mob_st, view::root_view, (390.0, 844.0), Env::new(false, 1.0));

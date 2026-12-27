@@ -84,8 +84,70 @@ fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// 生成进程/时间唯一的迁移临时文件名，避免并发启动的两个实例互相删除半成品
+fn unique_migration_tmp(parent: &Path, name: &str, kind: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".{name}.{}.{}.{}.{}.migrating{kind}",
+        std::process::id(),
+        nanos,
+        seq,
+        if kind.is_empty() { "main" } else { "wal" }
+    ))
+}
+
+/// SQLite 源文件快照指纹：大小 + 修改时间（WAL 变化会体现为大小/mtime 变化）
+type SnapshotSig = (Option<(u64, Option<std::time::SystemTime>)>, Option<(u64, Option<std::time::SystemTime>)>);
+
+fn file_signature(path: &Path) -> std::io::Result<Option<(u64, Option<std::time::SystemTime>)>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some((meta.len(), meta.modified().ok()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn source_signature(legacy: &Path, wal: &Path) -> std::io::Result<SnapshotSig> {
+    Ok((file_signature(legacy)?, file_signature(wal)?))
+}
+
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+fn sync_parent_dir(parent: &Path) {
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+/// 无覆盖发布：目标已存在时失败（AlreadyExists），避免 rename 覆盖其它进程刚创建的文件
+fn publish_no_clobber(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            // 少数文件系统不支持硬链接：锁内先确认目标不存在再 rename
+            if target.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "target already exists",
+                ));
+            }
+            std::fs::rename(tmp, target)
+        }
+    }
+}
+
 /// 将旧版数据库（含 WAL 中尚未 checkpoint 的已提交写入）原子迁移到目标路径：
-/// 先写入同目录临时文件，再按「WAL → 主库」顺序 rename 发布，失败时清理临时文件并返回错误以便下次重试。
+/// 获取跨进程锁并确认源库在复制期间保持静止（无热回滚日志），以唯一临时文件写入并 fsync，
+/// 再按「WAL → 主库」顺序无覆盖发布；失败时只清理本次临时文件并返回错误以便下次重试。
 fn migrate_legacy_db(legacy: &Path, target: &Path) -> std::io::Result<bool> {
     if target.exists() || !legacy.is_file() || same_database_path(legacy, target) {
         return Ok(false);
@@ -99,40 +161,107 @@ fn migrate_legacy_db(legacy: &Path, target: &Path) -> std::io::Result<bool> {
         return Ok(false);
     };
     let name = file_name.to_string_lossy();
-    let tmp_main = parent.join(format!("{name}.migrating"));
-    let tmp_wal = parent.join(format!("{name}.migrating-wal"));
+    let legacy_wal = sqlite_sidecar(legacy, "-wal");
+    let legacy_journal = sqlite_sidecar(legacy, "-journal");
     let target_wal = sqlite_sidecar(target, "-wal");
-    // 清理上次中断遗留的半成品
-    let _ = std::fs::remove_file(&tmp_main);
-    let _ = std::fs::remove_file(&tmp_wal);
 
-    let result = (|| -> std::io::Result<()> {
-        std::fs::copy(legacy, &tmp_main)?;
-        let legacy_wal = sqlite_sidecar(legacy, "-wal");
-        let has_wal = legacy_wal.is_file();
-        if has_wal {
-            std::fs::copy(&legacy_wal, &tmp_wal)?;
+    // 跨进程互斥锁（OS 在进程崩溃时自动释放，不留死锁）
+    let lock_path = parent.join(format!(".{name}.migrate.lock"));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if target.exists() {
+                return Ok(false);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "另一个进程正在迁移旧版数据库",
+            ));
         }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    if target.exists() {
+        return Ok(false);
+    }
+
+    let tmp_main = unique_migration_tmp(parent, &name, "");
+    let tmp_wal = unique_migration_tmp(parent, &name, "-wal");
+    let cleanup_tmp = || {
+        let _ = std::fs::remove_file(&tmp_main);
+        let _ = std::fs::remove_file(&tmp_wal);
+    };
+    let mut published_wal = false;
+
+    let result = (|| -> std::io::Result<bool> {
+        // 校验源库静止：若存在热回滚日志或复制期间主库/WAL 指纹变化，则重试若干次后报错
+        let mut stable = false;
+        let mut has_wal = false;
+        for attempt in 0..5u32 {
+            if legacy_journal.exists() {
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                return Err(std::io::Error::other(
+                    "旧版数据库存在未处理的回滚日志，无法安全迁移",
+                ));
+            }
+            let pre = source_signature(legacy, &legacy_wal)?;
+            has_wal = pre.1.is_some();
+            std::fs::copy(legacy, &tmp_main)?;
+            if has_wal {
+                std::fs::copy(&legacy_wal, &tmp_wal)?;
+            }
+            let post = source_signature(legacy, &legacy_wal)?;
+            if pre == post && !legacy_journal.exists() {
+                stable = true;
+                break;
+            }
+            cleanup_tmp();
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        if !stable {
+            return Err(std::io::Error::other(
+                "旧版数据库在复制期间被写入，无法获得一致快照",
+            ));
+        }
+        sync_file(&tmp_main)?;
+        if has_wal {
+            sync_file(&tmp_wal)?;
+        }
+
         // 先发布 WAL 再发布主库，避免出现「主库已就位但 WAL 缺失」的半迁移状态
         let _ = std::fs::remove_file(&target_wal);
         if has_wal {
-            std::fs::rename(&tmp_wal, &target_wal)?;
+            publish_no_clobber(&tmp_wal, &target_wal)?;
+            published_wal = true;
         }
-        match std::fs::rename(&tmp_main, target) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if has_wal {
-                    let _ = std::fs::remove_file(&target_wal);
-                }
-                Err(e)
+        match publish_no_clobber(&tmp_main, target) {
+            Ok(()) => {
+                sync_parent_dir(parent);
+                Ok(true)
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // 已被其它进程发布：清掉本次临时文件，不删除可能属于对方的 target-wal
+                Ok(false)
+            }
+            Err(e) => Err(e),
         }
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_main);
-        let _ = std::fs::remove_file(&tmp_wal);
+    cleanup_tmp();
+    if result.is_err() && published_wal && !target.exists() {
+        // 仅当目标主库不存在且本次确实发布过 WAL 时才回滚，避免误删并发实例已发布的数据
+        let _ = std::fs::remove_file(&target_wal);
     }
-    result.map(|()| true)
+    result
 }
 
 pub fn default_db_path() -> PathBuf {
@@ -168,6 +297,11 @@ pub fn default_db_path() -> PathBuf {
                 legacy.display(),
                 target.display()
             );
+            // 迁移失败时不要退回 target（打开会创建空库并永久跳过迁移），
+            // 先直接打开旧库继续工作，下次启动仍会重试迁移
+            if legacy.is_file() {
+                return legacy;
+            }
         }
     }
     target
@@ -270,16 +404,29 @@ fn seed_english_demo(st: &mut AppState) {
     }];
 }
 
+fn fatal_startup(err: String) -> AppState {
+    eprintln!("Runotion: 启动失败：{err}");
+    std::process::exit(1)
+}
+
+fn new_memory_state() -> AppState {
+    AppState::new_in_memory().unwrap_or_else(fatal_startup)
+}
+
+fn open_desktop_state(path: PathBuf) -> AppState {
+    AppState::open_file(path).unwrap_or_else(fatal_startup)
+}
+
 /// 根据 `RUNOTION_SCENE` 构建对应预设场景状态（供 `--snap` 多场景视觉自审）
 pub fn initial_state_from_env() -> AppState {
     match std::env::var("RUNOTION_SCENE").ok().as_deref() {
         Some("en-desktop-light") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             seed_english_demo(&mut st);
             st
         }
         Some("en-desktop-dark") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             seed_english_demo(&mut st);
             st.theme_mode = ThemeMode::Dark;
             st.ai_mode = AiPanelMode::SidePanel;
@@ -303,13 +450,13 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("en-mobile-home") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             seed_english_demo(&mut st);
             st.nav_view = NavView::Home;
             st
         }
         Some("en-mobile-page") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             seed_english_demo(&mut st);
             st.nav_view = NavView::Page;
             st
@@ -321,7 +468,7 @@ pub fn initial_state_from_env() -> AppState {
                 RichText, SelectOption, Store,
             };
 
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             seed_english_demo(&mut st);
             let is_mob_dark = scene == "en-mobile-dark-db";
             if is_mob_dark {
@@ -525,7 +672,7 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("mobile-dark-db") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.theme_mode = ThemeMode::Dark;
             st.apply_template("projects_tasks");
             if let Some(tbl) = st
@@ -541,7 +688,7 @@ pub fn initial_state_from_env() -> AppState {
         Some("en-desktop-code") => {
             use runotion_core::{BlockKind, CreatePageInput, PageKind, PageStyle, RichText, Store};
 
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             seed_english_demo(&mut st);
             st.theme_mode = ThemeMode::Dark;
 
@@ -606,7 +753,7 @@ pub fn initial_state_from_env() -> AppState {
         Some("desktop-code") => {
             use runotion_core::{BlockKind, CreatePageInput, PageKind, PageStyle, RichText, Store};
 
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.theme_mode = ThemeMode::Dark;
 
             if let Ok(page) = st.store.create_page(CreatePageInput {
@@ -668,7 +815,7 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("en-desktop-ai-home") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             seed_english_demo(&mut st);
             st.theme_mode = ThemeMode::Dark;
             st.nav_view = NavView::AiHome;
@@ -691,9 +838,9 @@ pub fn initial_state_from_env() -> AppState {
             });
             st
         }
-        Some("desktop-light") => AppState::new_in_memory(),
+        Some("desktop-light") => new_memory_state(),
         Some("desktop-ai") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             if let Some(first_id) = st.active_blocks.first().map(|b| b.id.clone()) {
                 st.open_inline_ai(&first_id, "总结当前页");
                 st.trigger_inline_ai_preview(Some("提炼核心要点"));
@@ -703,7 +850,7 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("desktop-ai-home") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.nav_view = NavView::AiHome;
             st.send_ai_chat(Some("整理本周核心工作目标"));
             st.start_new_ai_thread();
@@ -715,26 +862,26 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("desktop-ai-settings") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.ai_mode = AiPanelMode::SidePanel;
             st.open_ai_settings();
             st
         }
         Some("desktop-dark") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.theme_mode = ThemeMode::Dark;
             st.ai_mode = AiPanelMode::SidePanel;
             st.send_ai_chat(Some("Runotion"));
             st
         }
-        Some("mobile-light") => AppState::new_in_memory(),
+        Some("mobile-light") => new_memory_state(),
         Some("mobile-home") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.nav_view = NavView::Home;
             st
         }
         Some("mobile-home-menu") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.nav_view = NavView::Home;
             if let Some(pid) = st.pages.first().map(|p| p.id.clone()) {
                 st.open_page_menu(&pid, false);
@@ -742,20 +889,20 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("mobile-page-menu") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.nav_view = NavView::Page;
             st.style_popover_open = true;
             st
         }
         Some("mobile-ai") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.nav_view = NavView::AiHome;
             st.send_ai_chat(Some("梳理今日待办"));
             st.ai_threads_drawer_open = true;
             st
         }
         Some("desktop-db-table") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.apply_template("projects_tasks");
             if let Some(tbl) = st
                 .db_views
@@ -777,12 +924,12 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("desktop-db-board") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.apply_template("projects_tasks");
             st
         }
         Some("desktop-db-calendar") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.apply_template("projects_tasks");
             if let Some(cal) = st
                 .db_views
@@ -795,22 +942,22 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         Some("desktop-db-gallery") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.apply_template("reading_library");
             st
         }
         Some("desktop-templates") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.templates_open = true;
             st
         }
         Some("desktop-sync") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.open_import_sync();
             st
         }
         Some("mobile-db-peek") => {
-            let mut st = AppState::new_in_memory();
+            let mut st = new_memory_state();
             st.apply_template("projects_tasks");
             if let Some(tbl) = st
                 .db_views
@@ -832,7 +979,7 @@ pub fn initial_state_from_env() -> AppState {
             st
         }
         _ => {
-            let mut st = AppState::open_file(default_db_path());
+            let mut st = open_desktop_state(default_db_path());
             if let Ok(raw_pid) = std::env::var("RUNOTION_INITIAL_PAGE") {
                 let pid = runotion_core::Id::from_raw(raw_pid);
                 if st.pages.iter().any(|p| p.id == pid) {

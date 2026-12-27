@@ -177,8 +177,19 @@ impl AppState {
             return;
         };
 
-        // 复制块内容并保持父子嵌套映射
-        let src_blocks = self.store.list_blocks(page_id).unwrap_or_default();
+        // 复制块内容并保持父子嵌套映射；任一读取/写入失败都回滚新建副本页
+        let src_blocks = match self.store.list_blocks(page_id) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                let _ = self.store.purge_page(&created.id);
+                self.page_menu = None;
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("创建页面副本失败：{e}"),
+                    Locale::EnUs => format!("Failed to duplicate page: {e}"),
+                });
+                return;
+            }
+        };
         let mut id_map: HashMap<Id, Id> = HashMap::new();
         for b in &src_blocks {
             id_map.insert(b.id.clone(), Id::new());
@@ -205,8 +216,16 @@ impl AppState {
                 })
             })
             .collect();
-        if !cloned_blocks.is_empty() {
-            let _ = self.store.replace_page_blocks(&created.id, &cloned_blocks);
+        if !cloned_blocks.is_empty()
+            && let Err(e) = self.store.replace_page_blocks(&created.id, &cloned_blocks)
+        {
+            let _ = self.store.purge_page(&created.id);
+            self.page_menu = None;
+            self.status_toast = Some(match self.locale {
+                Locale::ZhCn => format!("创建页面副本失败：{e}"),
+                Locale::EnUs => format!("Failed to duplicate page: {e}"),
+            });
+            return;
         }
 
         self.reload_sidebar();
@@ -348,26 +367,40 @@ impl AppState {
         let mut changed = false;
         let pid = peek.page_id.clone();
         let new_title = peek.title_edit.text.clone();
-        // 仅当预览标题相对打开时的快照发生变化才写入，避免未触碰的旧标题覆盖主编辑器新输入
+        let mut save_error: Option<String> = None;
+        // 仅当预览标题相对打开/上次落盘基线发生变化才写入，写入失败不推进基线以便重试
         if new_title != peek.original_title {
-            if let Ok(cur) = self.store.get_page(&pid)
-                && cur.title != new_title
-            {
-                let _ = self.store.update_page(
+            match self.store.get_page(&pid) {
+                Ok(cur) if cur.title == new_title => {
+                    peek.original_title = new_title;
+                }
+                Ok(_) => match self.store.update_page(
                     &pid,
                     UpdatePagePatch {
                         title: Some(new_title.clone()),
                         ..Default::default()
                     },
-                );
-                if self.active_page_id.as_ref() == Some(&pid) {
-                    self.title_edit = TextEdit::new(&new_title);
+                ) {
+                    Ok(_) => {
+                        if self.active_page_id.as_ref() == Some(&pid) {
+                            self.title_edit = TextEdit::new(&new_title);
+                        }
+                        peek.original_title = new_title;
+                        changed = true;
+                    }
+                    Err(e) => {
+                        if save_error.is_none() {
+                            save_error = Some(e.to_string());
+                        }
+                    }
+                },
+                Err(e) => {
+                    if save_error.is_none() {
+                        save_error = Some(e.to_string());
+                    }
                 }
-                changed = true;
             }
-            peek.original_title = new_title;
         }
-        let mut save_error: Option<String> = None;
         for b in &mut peek.blocks {
             if !peek_block_editable(&b.kind) {
                 continue;
@@ -641,7 +674,7 @@ mod tests {
 
     #[test]
     fn closing_peek_keeps_main_editor_edits() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let pid = st.active_page_id.clone().unwrap();
         let bid = st.active_blocks[0].id.clone();
         st.open_page_side_peek(&pid);
@@ -664,7 +697,7 @@ mod tests {
     #[test]
     fn switching_provider_never_reuses_or_deletes_foreign_key() {
         keychain::clear_test_vault();
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let openai_route = ModelRoute {
             label: "OpenAI".into(),
             provider: ProviderKind::OpenAiCompat,

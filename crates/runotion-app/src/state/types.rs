@@ -225,6 +225,8 @@ pub struct RowPeekState {
     pub row_id: Id,
     pub mode: PeekMode,
     pub title_edit: TextEdit,
+    /// 打开 Peek / 上次成功落盘时的标题基线，用于判断用户是否实际改过标题
+    pub title_baseline: String,
     pub prop_edits: HashMap<Id, TextEdit>,
     /// 打开 Peek / 上次落盘时各属性输入框的基线文本，用于判断用户是否实际改动（避免覆盖外部新值）
     pub prop_baselines: HashMap<Id, String>,

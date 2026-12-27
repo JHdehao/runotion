@@ -23,11 +23,34 @@ impl AppState {
         self.db_add_prop_open = false;
         self.row_peek = None;
 
-        let mut is_database = false;
-        if let Ok(page) = self.store.get_page(page_id) {
-            self.title_edit = TextEdit::new(&page.title);
-            is_database = page.kind == PageKind::Database;
-        }
+        // 先清空上一页残留编辑状态，再按目标页读取，避免读失败时把旧标题/旧块写回新页
+        self.title_edit = TextEdit::new("");
+        self.active_blocks.clear();
+        self.block_edits.clear();
+        self.image_path_edits.clear();
+        self.table_cell_edits.clear();
+        self.focused_block_id = None;
+
+        let page = match self.store.get_page(page_id) {
+            Ok(page) => page,
+            Err(e) => {
+                // 回退到侧栏缓存标题（若有），保证 flush 不会把空标题写到该页
+                self.title_edit = TextEdit::new(
+                    self.pages
+                        .iter()
+                        .find(|p| &p.id == page_id)
+                        .map(|p| p.title.as_str())
+                        .unwrap_or(""),
+                );
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("加载页面失败：{e}"),
+                    Locale::EnUs => format!("Failed to load page: {e}"),
+                });
+                return;
+            }
+        };
+        self.title_edit = TextEdit::new(&page.title);
+        let is_database = page.kind == PageKind::Database;
         if is_database {
             self.active_blocks.clear();
             self.block_edits.clear();
@@ -47,17 +70,34 @@ impl AppState {
         self.active_db_view_id = None;
         self.db_query = None;
 
-        let mut blocks = self.store.list_blocks(page_id).unwrap_or_default();
-        if blocks.is_empty()
-            && let Ok(b) = self.store.create_block(
+        let mut blocks = match self.store.list_blocks(page_id) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                // 读失败不能当成空页去创建占位段落，否则恢复后页面会凭空多一个块
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("加载页面块失败：{e}"),
+                    Locale::EnUs => format!("Failed to load page blocks: {e}"),
+                });
+                return;
+            }
+        };
+        if blocks.is_empty() {
+            match self.store.create_block(
                 page_id,
                 None,
                 None,
                 BlockKind::Paragraph,
                 RichText::empty(),
-            )
-        {
-            blocks.push(b);
+            ) {
+                Ok(b) => blocks.push(b),
+                Err(e) => {
+                    self.status_toast = Some(match self.locale {
+                        Locale::ZhCn => format!("初始化页面块失败：{e}"),
+                        Locale::EnUs => format!("Failed to initialize page block: {e}"),
+                    });
+                    return;
+                }
+            }
         }
         self.block_edits.clear();
         self.image_path_edits.clear();

@@ -57,6 +57,7 @@ impl AppState {
                 .map(|p| p.mode)
                 .unwrap_or(PeekMode::Side),
             title_edit: TextEdit::new(&page.title),
+            title_baseline: page.title.clone(),
             prop_edits,
             prop_baselines,
             properties: props,
@@ -113,18 +114,32 @@ impl AppState {
         let db_id = peek.database_id.clone();
         let row_id = peek.row_id.clone();
 
-        // 1. 同步行标题
+        // 1. 同步行标题：仅在相对基线确有改动时写回，避免未触碰的旧标题覆盖外部更新
         let new_title = peek.title_edit.text.clone();
-        if let Ok(cur) = self.store.get_page(&row_id)
-            && cur.title != new_title
-        {
-            let _ = self.store.update_page(
-                &row_id,
-                UpdatePagePatch {
-                    title: Some(new_title),
-                    ..Default::default()
+        if new_title != peek.title_baseline {
+            match self.store.get_page(&row_id) {
+                Ok(cur) if cur.title == new_title => {
+                    peek.title_baseline = new_title;
+                }
+                Ok(_) => match self.store.update_page(
+                    &row_id,
+                    UpdatePagePatch {
+                        title: Some(new_title.clone()),
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(_) => peek.title_baseline = new_title,
+                    Err(e) => {
+                        self.status_toast = Some(match self.locale {
+                            crate::i18n::Locale::ZhCn => format!("保存行标题失败：{e}"),
+                            crate::i18n::Locale::EnUs => format!("Failed to save row title: {e}"),
+                        });
+                    }
                 },
-            );
+                Err(_) => {
+                    // 读取失败时保留旧基线，下次 flush 重试
+                }
+            }
         }
 
         // 2. 同步文本/数字/日期/链接等属性输入框
@@ -167,8 +182,11 @@ impl AppState {
                 // 数字格式非法时不覆盖原值（避免输入中的临时状态被静默清空）
                 continue;
             };
-            if current.is_none_or(|cur| cur != &val) {
-                let _ = self.store.set_row_value(&row_id, &p.id, &val);
+            if current.is_none_or(|cur| cur != &val)
+                && self.store.set_row_value(&row_id, &p.id, &val).is_err()
+            {
+                // 写入失败时不推进基线，保留脏值以便下次 flush 重试
+                continue;
             }
             baseline_updates.push((p.id.clone(), raw.to_string()));
         }
@@ -176,14 +194,18 @@ impl AppState {
             peek.prop_baselines.insert(pid, raw);
         }
 
-        // 3. 同步行内块正文
+        // 3. 同步行内块正文：仅在写入成功后更新内存块，失败则保留差异供下次重试
         for b in &mut peek.blocks {
-            if let Some(edit) = peek.block_edits.get(&b.id)
-                && edit.text != b.content.plain_text()
-            {
-                b.content = RichText::from_plain(&edit.text);
-                b.updated_at = now_ms();
-                let _ = self.store.upsert_block(b);
+            let Some(edit) = peek.block_edits.get(&b.id) else {
+                continue;
+            };
+            if edit.text != b.content.plain_text() {
+                let mut updated = b.clone();
+                updated.content = RichText::from_plain(&edit.text);
+                updated.updated_at = now_ms();
+                if self.store.upsert_block(&updated).is_ok() {
+                    *b = updated;
+                }
             }
         }
 
@@ -219,7 +241,7 @@ fn parse_peek_property_input(prop_type: PropertyType, raw: &str) -> Option<Prope
     }
     Some(match prop_type {
         PropertyType::Number => {
-            let value = raw.parse::<f64>().ok()?;
+            let value = raw.parse::<f64>().ok().filter(|v| v.is_finite())?;
             PropertyValue::Number { value }
         }
         PropertyType::Date => match raw.split_once('→') {

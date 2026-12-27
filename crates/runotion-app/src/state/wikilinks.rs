@@ -192,21 +192,14 @@ impl AppState {
         } else {
             cleaned
         };
-        let updated_text = if let Some(edit) = self.block_edits.get_mut(&menu.block_id) {
+        let updated_text = self.block_edits.get(&menu.block_id).map(|edit| {
             let base = if let Some(open) = edit.text.rfind("[[") {
                 &edit.text[..open]
             } else {
                 edit.text.as_str()
             };
-            let next = format!("{base}[[{title_clean}]] ");
-            *edit = TextEdit::new(&next);
-            edit.set_single_line(false);
-            edit.focused = true;
-            edit.set_caret(next.len());
-            Some(next)
-        } else {
-            None
-        };
+            format!("{base}[[{title_clean}]] ")
+        });
         if let Some(next_text) = updated_text
             && let Some(idx) = self
                 .active_blocks
@@ -214,16 +207,31 @@ impl AppState {
                 .position(|b| b.id == menu.block_id)
         {
             let before = self.active_blocks.clone();
-            self.active_blocks[idx].content = RichText::from_plain(&next_text);
-            self.active_blocks[idx].updated_at = now_ms();
-            let updated = self.active_blocks[idx].clone();
-            if self.store.upsert_block(&updated).is_ok() {
-                self.push_blocks_tx(
-                    "插入双向链接",
-                    &before,
-                    &self.active_blocks,
-                    TxSource::User,
-                );
+            let mut updated = self.active_blocks[idx].clone();
+            updated.content = RichText::from_plain(&next_text);
+            updated.updated_at = now_ms();
+            // 先落盘成功再提交内存状态；失败时保留原块与原编辑文本（仍含 `[[query`）供重试
+            match self.store.upsert_block(&updated) {
+                Ok(_) => {
+                    self.active_blocks[idx] = updated;
+                    let mut edit = TextEdit::new(&next_text);
+                    edit.set_single_line(false);
+                    edit.focused = true;
+                    edit.set_caret(next_text.len());
+                    self.block_edits.insert(menu.block_id.clone(), edit);
+                    self.push_blocks_tx(
+                        "插入双向链接",
+                        &before,
+                        &self.active_blocks,
+                        TxSource::User,
+                    );
+                }
+                Err(e) => {
+                    self.status_toast = Some(match self.locale {
+                        Locale::ZhCn => format!("插入双向链接失败：{e}"),
+                        Locale::EnUs => format!("Failed to insert wikilink: {e}"),
+                    });
+                }
             }
         }
         self.backlink_index = None;
@@ -245,13 +253,12 @@ impl AppState {
             return;
         };
         let target_keys = link_title_keys(&active_title, self.locale);
-        if self.backlink_index.is_none() {
-            self.backlink_index = Some(BacklinkIndex::build(
-                &self.pages,
-                self.store.as_ref(),
-                self.locale,
-            ));
-        }
+        // 每次刷新都按当前存储重建倒排索引，避免块/页面被删除或改写后仍命中陈旧缓存
+        self.backlink_index = Some(BacklinkIndex::build(
+            &self.pages,
+            self.store.as_ref(),
+            self.locale,
+        ));
         let Some(index) = self.backlink_index.as_ref() else {
             return;
         };

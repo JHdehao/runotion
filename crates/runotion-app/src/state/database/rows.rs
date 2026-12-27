@@ -27,6 +27,7 @@ impl AppState {
             PropertyType::Checkbox => PropertyType::Url,
             _ => PropertyType::Text,
         };
+        let original_prop = prop.clone();
         prop.prop_type = next_type;
         if matches!(next_type, PropertyType::Select | PropertyType::Status)
             && prop.config.options.is_empty()
@@ -50,6 +51,17 @@ impl AppState {
             ];
         }
         prop.updated_at = now_ms();
+        // 先读取全部行：读失败时中止切换，避免 schema 已切新类型而单元格仍停留在旧 variant
+        let rows = match self.store.list_db_rows(db_id) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => format!("切换列类型失败：读取行数据失败：{e}"),
+                    Locale::EnUs => format!("Failed to switch column type: {e}"),
+                });
+                return;
+            }
+        };
         if let Err(e) = self.store.upsert_db_property(&prop) {
             self.status_toast = Some(match self.locale {
                 Locale::ZhCn => format!("切换列类型失败：{e}"),
@@ -57,43 +69,69 @@ impl AppState {
             });
             return;
         }
-        // 旧类型属性值按新类型迁移/清空，避免 cells 保留旧 variant 导致排序/过滤/公式读到缺失
-        let mut migrate_error: Option<String> = None;
-        let rows = self.store.list_db_rows(db_id).unwrap_or_default();
+        // 旧类型属性值按新类型迁移/清空；任何一步失败即回滚已迁移单元格与属性类型
+        let mut applied: Vec<(Id, PropertyValue)> = Vec::new();
         for row in rows {
             let Some(cur) = row.values.get(prop_id).cloned() else {
                 continue;
             };
             let next = coerce_property_value(next_type, cur.clone());
-            if next != cur
-                && let Err(e) = self.store.set_row_value(&row.page.id, prop_id, &next)
-                && migrate_error.is_none()
-            {
-                migrate_error = Some(e.to_string());
+            if next == cur {
+                continue;
             }
+            if let Err(e) = self.store.set_row_value(&row.page.id, prop_id, &next) {
+                let mut rollback_err: Option<String> = None;
+                for (rid, old) in applied.iter().rev() {
+                    if let Err(re) = self.store.set_row_value(rid, prop_id, old)
+                        && rollback_err.is_none()
+                    {
+                        rollback_err = Some(re.to_string());
+                    }
+                }
+                if let Err(re) = self.store.upsert_db_property(&original_prop)
+                    && rollback_err.is_none()
+                {
+                    rollback_err = Some(re.to_string());
+                }
+                if self.active_page_id.as_ref() == Some(db_id) {
+                    self.reload_active_database();
+                }
+                self.rebuild_inline_db_cache();
+                self.refresh_row_peek_values();
+                let suffix = rollback_err
+                    .map(|r| match self.locale {
+                        Locale::ZhCn => format!("（回滚失败：{r}）"),
+                        Locale::EnUs => format!(" (rollback failed: {r})"),
+                    })
+                    .unwrap_or_default();
+                self.status_toast = Some(match self.locale {
+                    Locale::ZhCn => {
+                        format!("列类型切换失败，已保留原类型：{e}{suffix}")
+                    }
+                    Locale::EnUs => {
+                        format!("Failed to switch column type, kept original: {e}{suffix}")
+                    }
+                });
+                return;
+            }
+            applied.push((row.page.id.clone(), cur));
         }
         if self.active_page_id.as_ref() == Some(db_id) {
             self.reload_active_database();
         }
         self.rebuild_inline_db_cache();
         self.refresh_row_peek_values();
-        self.status_toast = Some(match migrate_error {
-            Some(e) => match self.locale {
-                Locale::ZhCn => format!("列类型已切换，但部分单元格迁移失败：{e}"),
-                Locale::EnUs => format!("Column type switched, but migrating some cells failed: {e}"),
-            },
-            None => match self.locale {
-                Locale::ZhCn => format!(
-                    "列「{}」类型已切换为 {}",
-                    prop.name,
-                    property_type_label(next_type, self.locale)
-                ),
-                Locale::EnUs => format!(
-                    "Column \"{}\" switched to {}",
-                    prop.name,
-                    property_type_label(next_type, self.locale)
-                ),
-            },
+        self.status_toast = Some(match self.locale {
+            Locale::ZhCn => format!(
+                "列「{}」类型已切换为 {}",
+                prop.name,
+                property_type_label(next_type, self.locale)
+            ),
+            Locale::EnUs => format!(
+                "Column \"{}\" switched to {}",
+                prop.name,
+                property_type_label(next_type, self.locale)
+            ),
         });
     }
 
@@ -269,28 +307,45 @@ impl AppState {
         if prop.config.options.is_empty() {
             return;
         }
-        let cur_text = self
+        let current = self
             .store
             .list_db_rows(db_id)
             .ok()
             .and_then(|rows| rows.into_iter().find(|r| &r.page.id == row_id))
-            .and_then(|r| r.values.get(prop_id).cloned())
-            .map(|v| v.display_text())
-            .unwrap_or_default();
-        let idx = prop
-            .config
-            .options
-            .iter()
-            .position(|o| o.name == cur_text)
-            .map(|i| (i + 1) % prop.config.options.len())
-            .unwrap_or(0);
-        let next_name = prop.config.options[idx].name.clone();
-        let next_val = match prop.prop_type {
-            PropertyType::Status => PropertyValue::Status { value: next_name },
-            PropertyType::MultiSelect => PropertyValue::MultiSelect {
-                values: vec![next_name],
-            },
-            _ => PropertyValue::Select { value: next_name },
+            .and_then(|r| r.values.get(prop_id).cloned());
+        let next_val = if prop.prop_type == PropertyType::MultiSelect {
+            // MultiSelect 在现有已选集合上切换单个选项，绝不丢弃其它已选值
+            let mut values = match current {
+                Some(PropertyValue::MultiSelect { values }) => values,
+                _ => Vec::new(),
+            };
+            let last_idx = values
+                .last()
+                .and_then(|v| prop.config.options.iter().position(|o| &o.name == v));
+            let opt_idx = last_idx
+                .map(|i| (i + 1) % prop.config.options.len())
+                .unwrap_or(0);
+            let toggle_name = prop.config.options[opt_idx].name.clone();
+            if let Some(pos) = values.iter().position(|x| x == &toggle_name) {
+                values.remove(pos);
+            } else {
+                values.push(toggle_name);
+            }
+            PropertyValue::MultiSelect { values }
+        } else {
+            let cur_text = current.as_ref().map(PropertyValue::display_text).unwrap_or_default();
+            let idx = prop
+                .config
+                .options
+                .iter()
+                .position(|o| o.name == cur_text)
+                .map(|i| (i + 1) % prop.config.options.len())
+                .unwrap_or(0);
+            let next_name = prop.config.options[idx].name.clone();
+            match prop.prop_type {
+                PropertyType::Status => PropertyValue::Status { value: next_name },
+                _ => PropertyValue::Select { value: next_name },
+            }
         };
         let _ = self.store.set_row_value(row_id, prop_id, &next_val);
         if self.active_page_id.as_ref() == Some(db_id) {

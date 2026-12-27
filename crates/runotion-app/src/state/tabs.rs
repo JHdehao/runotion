@@ -5,17 +5,14 @@ use super::{
     PREF_RECENT_PAGES, SettingsTab, TabTarget, WorkspaceTab,
 };
 use rune::TextEdit;
-use runotion_core::{Block, BlockKind, Id, Page, PageKind, Store};
+use runotion_core::{Block, Id, Page, PageKind, Store};
 
 /// 判断从存储读出的块列表是否为空/仅空白且无媒体块（用于判定未编辑空白新建页）
 fn stored_blocks_are_blank(blocks: &[Block]) -> bool {
     blocks.len() <= 1
         && blocks.iter().all(|b| {
-            b.content.plain_text().trim().is_empty()
-                && !matches!(
-                    b.kind,
-                    BlockKind::Image { .. } | BlockKind::InlineDatabase { .. }
-                )
+            // 只有可编辑文本块且正文为空才算空白；表格/附件/子页面/分隔线等载荷类型一律视为有内容
+            b.kind.is_text_editable() && b.content.plain_text().trim().is_empty()
         })
 }
 
@@ -83,9 +80,12 @@ impl AppState {
                     .block_edits
                     .values()
                     .all(|e| e.text.trim().is_empty())
+                && self
+                    .table_cell_edits
+                    .values()
+                    .all(|e| e.text.trim().is_empty())
                 && self.active_blocks.iter().all(|b| {
-                    b.content.plain_text().trim().is_empty()
-                        && !matches!(b.kind, BlockKind::Image { .. } | BlockKind::InlineDatabase { .. })
+                    b.kind.is_text_editable() && b.content.plain_text().trim().is_empty()
                 });
             title_empty && blocks_empty
         } else {
@@ -524,7 +524,7 @@ mod tests {
 
     #[test]
     fn blank_cleanup_does_not_clear_first_page_title() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let first_id = st.pages[0].id.clone();
         st.select_page(&first_id);
         st.title_edit = TextEdit::new("必须保留的标题");
@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn sidebar_open_after_blank_keeps_original_tab_page() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let first_id = st.pages[0].id.clone();
         st.select_page(&first_id);
         st.title_edit = TextEdit::new("第一页标题");
@@ -589,7 +589,7 @@ mod tests {
             id: Id::new(),
             page_id: Id::new(),
             parent_block_id: None,
-            kind: BlockKind::Paragraph,
+            kind: runotion_core::BlockKind::Paragraph,
             content: runotion_core::RichText::from_plain("有内容"),
             position: "a".into(),
             created_at: 0,

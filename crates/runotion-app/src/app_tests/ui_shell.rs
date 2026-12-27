@@ -8,7 +8,7 @@ use runotion_core::Store;
 #[test]
 fn headless_desktop_and_mobile_render_clean() {
     // 1. 桌面默认纸白主题渲染
-    let st1 = AppState::new_in_memory();
+    let st1 = AppState::new_in_memory().unwrap();
     let mut rt = Runtime::new(st1, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
     rt.frame(0.0);
     assert!(rt.find("sidebar-shell").is_some());
@@ -17,7 +17,7 @@ fn headless_desktop_and_mobile_render_clean() {
     assert!(rt.find("nav-settings").is_some());
 
     // 2. 打开 Inline AI 紫光 Diff 预览 + 右侧并排 AI 助手
-    let mut st2 = AppState::new_in_memory();
+    let mut st2 = AppState::new_in_memory().unwrap();
     let first_bid = st2.active_blocks[0].id.clone();
     st2.open_inline_ai(&first_bid, "总结当前页");
     st2.trigger_inline_ai_preview(Some("提炼核心要点"));
@@ -32,7 +32,7 @@ fn headless_desktop_and_mobile_render_clean() {
     assert!(rt2.find("ai-settings-btn").is_some());
 
     // 3. 移动端 iPhone 视口（390x844 + safe_area）渲染：Notion iOS 原生主页 + 阅读态无双层工具条 + 键盘态自动避让
-    let mut st3 = AppState::new_in_memory();
+    let mut st3 = AppState::new_in_memory().unwrap();
     st3.nav_view = NavView::Home;
     let mut mob = Runtime::new(st3, view::root_view, (390.0, 844.0), Env::new(false, 1.0));
     mob.set_safe_area([59.0, 0.0, 34.0, 0.0]);
@@ -74,7 +74,7 @@ fn i18n_toggle_and_release_readiness() {
     let db = dir.join("runotion.db");
     let _ = std::fs::remove_file(&db);
 
-    let st = AppState::open_file(&db);
+    let st = AppState::open_file(&db).unwrap();
     assert_eq!(st.locale, Locale::ZhCn);
     let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
     rt.frame(0.0);
@@ -106,7 +106,7 @@ fn i18n_toggle_and_release_readiness() {
     drop(rt);
 
     // 模拟重启重建状态：语言与自动同步偏好从 SQLite 恢复
-    let reopened = AppState::open_file(&db);
+    let reopened = AppState::open_file(&db).unwrap();
     assert_eq!(reopened.locale, Locale::EnUs);
     assert!(reopened.auto_sync_enabled);
     let mut rt2 = Runtime::new(reopened, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
@@ -129,7 +129,7 @@ fn i18n_toggle_and_release_readiness() {
     assert!(!std_dir.as_os_str().is_empty());
 
     // 3. 自动同步开关持久化 + 本地 JSON 备份导出
-    let mut st2 = AppState::new_in_memory();
+    let mut st2 = AppState::new_in_memory().unwrap();
     assert!(!st2.auto_sync_enabled);
     st2.toggle_auto_sync();
     assert!(st2.auto_sync_enabled);
@@ -157,7 +157,7 @@ fn i18n_toggle_and_release_readiness() {
 
 #[test]
 fn sidebar_sections_collapse_and_expand_persist() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     if st.favorites.is_empty() {
         let pid = st.active_page_id.clone().unwrap();
         st.toggle_favorite_page(&pid);
@@ -209,7 +209,7 @@ fn mobile_more_sheets_open_and_have_visible_rect() {
     };
 
     // 1) 手机首页点击列表行右侧 `•••`
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.nav_view = NavView::Home;
     let first_pid = st.pages[0].id.clone();
     let mut rt = Runtime::new(st, view::root_view, (390.0, 844.0), Env::new(false, 1.0));
@@ -228,7 +228,7 @@ fn mobile_more_sheets_open_and_have_visible_rect() {
     );
 
     // 2) 手机详情页点击右上角 `•••`
-    let mut st2 = AppState::new_in_memory();
+    let mut st2 = AppState::new_in_memory().unwrap();
     st2.nav_view = NavView::Page;
     let mut rt2 = Runtime::new(st2, view::root_view, (390.0, 844.0), Env::new(false, 1.0));
     rt2.frame(0.0);
@@ -263,7 +263,7 @@ fn mobile_more_sheets_open_and_have_visible_rect() {
 
 #[test]
 fn ephemeral_blank_new_page_auto_discarded_when_unedited() {
-    let st = AppState::new_in_memory();
+    let st = AppState::new_in_memory().unwrap();
     let orig_pages = st.pages.len();
     let orig_tabs = st.tabs.len();
     let orig_tab_id = st.active_tab_id.clone().unwrap();
@@ -302,7 +302,7 @@ fn ephemeral_blank_new_page_auto_discarded_when_unedited() {
     assert!(rt.state.pages.iter().any(|p| p.id == real_id));
 
     // 3) 移动端点击底部「新建」，没写字直接点返回主页 → 自动回收空页面，不留空条目
-    let mut st_mob = AppState::new_in_memory();
+    let mut st_mob = AppState::new_in_memory().unwrap();
     st_mob.nav_view = NavView::Home;
     let mob_orig_pages = st_mob.pages.len();
     let mut rt_mob = Runtime::new(st_mob, view::root_view, (390.0, 844.0), Env::new(false, 1.0));
@@ -318,7 +318,7 @@ fn ephemeral_blank_new_page_auto_discarded_when_unedited() {
 
 #[test]
 fn trash_permanent_delete_requires_inline_confirmation() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let pid = st.pages[0].id.clone();
     st.trash_page(&pid);
     assert!(st.trash.iter().any(|p| p.id == pid));
@@ -354,7 +354,7 @@ fn stale_menus_do_not_swallow_keys_and_both_menus_are_exclusive() {
     use rune::{Key, KeyEvent, Mods};
 
     // `/[[` 同时命中时只保留 wikilink 菜单，避免斜杠菜单常显却不可导航
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let bid = st.active_blocks[0].id.clone();
     if let Some(ed) = st.block_edits.get_mut(&bid) {
         *ed = rune::TextEdit::new("/[[A");
@@ -366,7 +366,7 @@ fn stale_menus_do_not_swallow_keys_and_both_menus_are_exclusive() {
     assert!(st.slash_menu.is_none());
 
     // 菜单打开后焦点切到标题框：按键不得再触发旧块菜单，且过期菜单被清理
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let bid = st.active_blocks[0].id.clone();
     if let Some(ed) = st.block_edits.get_mut(&bid) {
         ed.focused = true;

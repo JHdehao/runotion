@@ -2,47 +2,40 @@
 
 use super::*;
 
-impl AppState {
-    pub fn open_file(db_path: impl AsRef<Path>) -> Self {
-        let path = db_path.as_ref();
-        let mut open_error: Option<String> = None;
-        let store = match SqliteStore::open(path, "desktop-local") {
-            Ok(store) => store,
-            Err(e) => {
-                eprintln!(
-                    "Runotion: 无法打开本地数据库 ({}): {e}",
-                    path.display()
-                );
-                open_error = Some(e.to_string());
-                Self::fallback_mem_store()
-            }
-        };
-        let mut st = Self::from_store(store);
-        if let Some(err) = open_error {
-            st.status_toast = Some(match st.locale {
-                Locale::ZhCn => format!("无法打开本地数据库（{}），已临时使用内存库：{err}", path.display()),
-                Locale::EnUs => format!(
-                    "Failed to open local database ({}); using temporary in-memory store: {err}",
-                    path.display()
-                ),
-            });
+/// 读取偏好 JSON/文本；读库错误记入 `errors` 并退回默认值，避免瞬时错误被静默忽略
+fn load_pref<T: Default>(
+    store: &SqliteStore,
+    key: &str,
+    errors: &mut Vec<String>,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> T {
+    match store.get_pref(key) {
+        Ok(Some(raw)) => parse(&raw).unwrap_or_default(),
+        Ok(None) => T::default(),
+        Err(e) => {
+            errors.push(format!("{key}: {e}"));
+            T::default()
         }
-        st
+    }
+}
+
+impl AppState {
+    /// 打开本地数据库；打开失败直接返回错误，由调用方/入口决定如何退出，绝不静默切换到易失内存库
+    pub fn open_file(db_path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = db_path.as_ref();
+        let store = SqliteStore::open(path, "desktop-local").map_err(|e| {
+            format!("无法打开本地数据库（{}）：{e}", path.display())
+        })?;
+        Ok(Self::from_store(store))
     }
 
     /// 内存库 = 测试 / 截图场景：AI 走离线回放引擎（同一条 AG-UI 事件归约链路，零网络）
-    pub fn new_in_memory() -> Self {
-        let mut st = Self::from_store(Self::fallback_mem_store());
+    pub fn new_in_memory() -> Result<Self, String> {
+        let store = SqliteStore::open_in_memory("mem-local")
+            .map_err(|e| format!("无法打开内存数据库：{e}"))?;
+        let mut st = Self::from_store(store);
         st.ai = AiRuntime::offline_demo();
-        st
-    }
-
-    pub(super) fn fallback_mem_store() -> SqliteStore {
-        // 内存库打开仅受极低概率 OOM 影响；失败时退到进程私有临时文件
-        match SqliteStore::open_in_memory("mem-local") {
-            Ok(s) => s,
-            Err(_) => unreachable_store_fallback(),
-        }
+        Ok(st)
     }
 
     pub fn welcome_ai_message() -> AiChatMessage {
@@ -57,74 +50,105 @@ impl AppState {
     }
 
     pub(super) fn from_store(store: SqliteStore) -> Self {
-        let pages = store.seed_welcome_if_empty().unwrap_or_default();
-        let favorites = store.list_favorites().unwrap_or_default();
-        let trash = store.list_trash().unwrap_or_default();
-        let ai_threads = store.list_ai_threads(30).unwrap_or_default();
+        let mut load_errors: Vec<String> = Vec::new();
+        let pages = match store.seed_welcome_if_empty() {
+            Ok(v) => v,
+            Err(e) => {
+                load_errors.push(format!("welcome: {e}"));
+                Vec::new()
+            }
+        };
+        let favorites = match store.list_favorites() {
+            Ok(v) => v,
+            Err(e) => {
+                load_errors.push(format!("favorites: {e}"));
+                Vec::new()
+            }
+        };
+        let trash = match store.list_trash() {
+            Ok(v) => v,
+            Err(e) => {
+                load_errors.push(format!("trash: {e}"));
+                Vec::new()
+            }
+        };
+        let ai_threads = match store.list_ai_threads(30) {
+            Ok(v) => v,
+            Err(e) => {
+                load_errors.push(format!("ai_threads: {e}"));
+                Vec::new()
+            }
+        };
         let ai = AiRuntime::from_store_and_env(&store);
         let ai_settings = AiSettingsDraft::from_route(&ai.route, ai.allow_writes);
-        let sync_config: SyncConfig = store
-            .get_pref(PREF_SYNC_CONFIG)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let sync_config: SyncConfig = load_pref(
+            &store,
+            PREF_SYNC_CONFIG,
+            &mut load_errors,
+            |raw| serde_json::from_str::<SyncConfig>(raw).ok(),
+        );
         let sync_endpoint_edit = TextEdit::new(&sync_config.endpoint);
         // 不预填已保存 Token，留空保存时沿用旧值，避免明文裸露与误改
         let sync_token_edit = TextEdit::new("");
-        let sync_pending_count = store.list_pending_sync_ops(500).map_or(0, |v| v.len());
-        let auto_sync_enabled = store
-            .get_pref(PREF_AUTO_SYNC)
-            .ok()
-            .flatten()
-            .is_some_and(|raw| matches!(raw.trim().trim_matches('"'), "1" | "true"));
-        let locale = store
-            .get_pref(PREF_LOCALE)
-            .ok()
-            .flatten()
-            .and_then(|raw| Locale::from_pref(&raw))
-            .unwrap_or_default();
-        let sidebar_prefs: SidebarPrefs = store
-            .get_pref(PREF_SIDEBAR_PREFS)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        let panel_widths: [f32; 3] = store
-            .get_pref(PREF_PANEL_WIDTHS)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or([368.0, 232.0, 520.0]);
-        let offline_pinned_pages: HashSet<Id> = store
-            .get_pref(PREF_OFFLINE_PINNED)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(Id::from_raw)
-            .collect();
-        let wiki_pages: HashSet<Id> = store
-            .get_pref(PREF_WIKI_PAGES)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(Id::from_raw)
-            .collect();
-        let persisted_recent: Vec<Id> = store
-            .get_pref(PREF_RECENT_PAGES)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(Id::from_raw)
-            .filter(|id| pages.iter().any(|p| &p.id == id))
-            .take(MAX_RECENT_PAGES_CAP)
-            .collect();
+        let sync_pending_count = match store.list_pending_sync_ops(500) {
+            Ok(v) => v.len(),
+            Err(e) => {
+                load_errors.push(format!("sync_pending: {e}"));
+                0
+            }
+        };
+        let auto_sync_enabled = load_pref(&store, PREF_AUTO_SYNC, &mut load_errors, |raw| {
+            Some(matches!(raw.trim().trim_matches('"'), "1" | "true"))
+        });
+        let locale = load_pref(&store, PREF_LOCALE, &mut load_errors, |raw| {
+            Locale::from_pref(raw)
+        });
+        let sidebar_prefs: SidebarPrefs = load_pref(
+            &store,
+            PREF_SIDEBAR_PREFS,
+            &mut load_errors,
+            |raw| serde_json::from_str::<SidebarPrefs>(raw).ok(),
+        );
+        let panel_widths_loaded: [f32; 3] = load_pref(
+            &store,
+            PREF_PANEL_WIDTHS,
+            &mut load_errors,
+            |raw| serde_json::from_str::<[f32; 3]>(raw).ok(),
+        );
+        let panel_widths = if panel_widths_loaded.iter().all(|v| *v == 0.0) {
+            [368.0, 232.0, 520.0]
+        } else {
+            panel_widths_loaded
+        };
+        let offline_pinned_pages: HashSet<Id> = load_pref(
+            &store,
+            PREF_OFFLINE_PINNED,
+            &mut load_errors,
+            |raw| serde_json::from_str::<Vec<String>>(raw).ok(),
+        )
+        .into_iter()
+        .map(Id::from_raw)
+        .collect();
+        let wiki_pages: HashSet<Id> = load_pref(
+            &store,
+            PREF_WIKI_PAGES,
+            &mut load_errors,
+            |raw| serde_json::from_str::<Vec<String>>(raw).ok(),
+        )
+        .into_iter()
+        .map(Id::from_raw)
+        .collect();
+        let persisted_recent: Vec<Id> = load_pref(
+            &store,
+            PREF_RECENT_PAGES,
+            &mut load_errors,
+            |raw| serde_json::from_str::<Vec<String>>(raw).ok(),
+        )
+        .into_iter()
+        .map(Id::from_raw)
+        .filter(|id| pages.iter().any(|p| &p.id == id))
+        .take(MAX_RECENT_PAGES_CAP)
+        .collect();
         let first_id = pages.first().map(|p| p.id.clone());
 
         let mut st = Self {
@@ -186,6 +210,7 @@ impl AppState {
             trash_confirm_id: None,
             history_open: false,
             recent_tx_records: Vec::new(),
+            discarded_tx_ids: HashSet::new(),
             palette_open: false,
             palette_query: TextEdit::new(""),
             palette_hits: Vec::new(),
@@ -239,6 +264,13 @@ impl AppState {
             status_toast: None,
             mcp_endpoint: None,
         };
+        if !load_errors.is_empty() {
+            let detail = load_errors.join("；");
+            st.status_toast = Some(match st.locale {
+                Locale::ZhCn => format!("启动时部分数据读取失败：{detail}"),
+                Locale::EnUs => format!("Some workspace data failed to load at startup: {detail}"),
+            });
+        }
 
         if let Some(pid) = first_id {
             st.select_page(&pid);
@@ -304,24 +336,4 @@ impl AppState {
         }
     }
 
-}
-
-fn unreachable_store_fallback() -> SqliteStore {
-    // 仅在内存库打开失败的极端系统状态下兜底：使用本进程私有唯一临时文件，最多尝试一次，
-    // 失败时向用户输出明确错误并退出，避免无限紧密重试占满 CPU 或写入共享固定路径。
-    let path = std::env::temp_dir().join(format!(
-        "runotion-fallback-{}-{}.db",
-        std::process::id(),
-        now_ms()
-    ));
-    match SqliteStore::open(&path, "fallback") {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "Runotion: 无法打开内存数据库或临时回退数据库 ({}): {e}",
-                path.display()
-            );
-            std::process::exit(1);
-        }
-    }
 }

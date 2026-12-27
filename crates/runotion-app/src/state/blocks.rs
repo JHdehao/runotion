@@ -156,39 +156,70 @@ impl AppState {
                 BlockKind::BulletedList | BlockKind::NumberedList | BlockKind::Todo { .. }
             )
         {
+            let prev = self.active_blocks[idx].clone();
             self.active_blocks[idx].kind = BlockKind::Paragraph;
-            let _ = self.store.upsert_block(&self.active_blocks[idx]);
-            self.push_blocks_tx("退出列表", &before, &self.active_blocks, TxSource::User);
+            if self.store.upsert_block(&self.active_blocks[idx]).is_ok() {
+                self.push_blocks_tx("退出列表", &before, &self.active_blocks, TxSource::User);
+            } else {
+                self.active_blocks[idx] = prev;
+            }
             return;
         }
 
         let (left, right) = split_plain_at(&text, caret);
-        self.active_blocks[idx].content = RichText::from_plain(&left);
-        self.active_blocks[idx].updated_at = now_ms();
-        let _ = self.store.upsert_block(&self.active_blocks[idx]);
-
-        if let Some(edit) = self.block_edits.get_mut(block_id) {
-            *edit = TextEdit::new(&left);
-            edit.focused = false;
-        }
-
+        // 先创建右半块，再写入左半块；任一步失败即回滚，避免右半文本永久丢失
         let next_kind = continuation_kind_on_enter(&current.kind);
-        if let Ok(new_block) = self.store.create_block(
+        let new_block = match self.store.create_block(
             &page_id,
             current.parent_block_id.clone(),
             Some(block_id),
             next_kind,
             RichText::from_plain(&right),
         ) {
-            let new_id = new_block.id.clone();
-            let mut new_edit = TextEdit::new(&right);
-            new_edit.focused = true;
-            new_edit.set_caret(0);
-            self.block_edits.insert(new_id.clone(), new_edit);
-            self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
-            self.focused_block_id = Some(new_id);
-            self.push_blocks_tx("拆分块", &before, &self.active_blocks, TxSource::User);
+            Ok(b) => b,
+            Err(e) => {
+                self.status_toast = Some(match self.locale {
+                    crate::i18n::Locale::ZhCn => format!("拆分块失败：{e}"),
+                    crate::i18n::Locale::EnUs => format!("Failed to split block: {e}"),
+                });
+                return;
+            }
+        };
+        let prev_block = self.active_blocks[idx].clone();
+        self.active_blocks[idx].content = RichText::from_plain(&left);
+        self.active_blocks[idx].updated_at = now_ms();
+        if let Err(e) = self.store.upsert_block(&self.active_blocks[idx]) {
+            self.active_blocks[idx] = prev_block;
+            let _ = self.store.delete_block(&new_block.id);
+            self.status_toast = Some(match self.locale {
+                crate::i18n::Locale::ZhCn => format!("拆分块失败：{e}"),
+                crate::i18n::Locale::EnUs => format!("Failed to split block: {e}"),
+            });
+            return;
         }
+
+        if let Some(edit) = self.block_edits.get_mut(block_id) {
+            *edit = TextEdit::new(&left);
+            edit.focused = false;
+        }
+
+        let new_id = new_block.id.clone();
+        let mut new_edit = TextEdit::new(&right);
+        new_edit.focused = true;
+        new_edit.set_caret(0);
+        self.block_edits.insert(new_id.clone(), new_edit);
+        self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_else(|_| {
+            let mut blocks = self.active_blocks.clone();
+            blocks.push(new_block.clone());
+            blocks.sort_by(|a, b| {
+                a.position
+                    .cmp(&b.position)
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+            });
+            blocks
+        });
+        self.focused_block_id = Some(new_id);
+        self.push_blocks_tx("拆分块", &before, &self.active_blocks, TxSource::User);
     }
 
     /// 块首 Backspace：先降级块类型，已是 Paragraph 则与上一可见块合并
@@ -450,7 +481,27 @@ impl AppState {
             self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_default();
             if self.active_blocks.is_empty() {
                 self.focused_block_id = None;
-                self.insert_block_after(None, BlockKind::Paragraph, "");
+                // 删除最后一个块与补建占位段落合并为同一条事务，Undo 才能恢复被删块
+                if let Ok(nb) = self.store.create_block(
+                    &page_id,
+                    None,
+                    None,
+                    BlockKind::Paragraph,
+                    RichText::empty(),
+                ) {
+                    let new_id = nb.id.clone();
+                    for e in self.block_edits.values_mut() {
+                        e.focused = false;
+                    }
+                    let mut edit = TextEdit::new("");
+                    edit.focused = true;
+                    self.block_edits.insert(new_id.clone(), edit);
+                    self.focused_block_id = Some(new_id);
+                    self.title_edit.focused = false;
+                    self.active_blocks = self.store.list_blocks(&page_id).unwrap_or_else(|_| vec![nb]);
+                }
+                self.push_blocks_tx("删除块", &before, &self.active_blocks, TxSource::User);
+                self.prune_image_cache();
             } else {
                 if self
                     .focused_block_id
@@ -591,35 +642,81 @@ impl AppState {
                     return;
                 };
                 let before = self.active_blocks.clone();
-                self.turn_block_into(&block_id, BlockKind::ColumnList, true);
-                if let Ok(col_l) = self.store.create_block(
-                    &page_id,
-                    Some(block_id.clone()),
-                    None,
-                    BlockKind::Column { ratio: 0.5 },
-                    RichText::empty(),
-                ) && let Ok(col_r) = self.store.create_block(
-                    &page_id,
-                    Some(block_id.clone()),
-                    Some(&col_l.id),
-                    BlockKind::Column { ratio: 0.5 },
-                    RichText::empty(),
-                ) {
-                    let _ = self.store.create_block(
-                        &page_id,
-                        Some(col_l.id.clone()),
-                        None,
-                        BlockKind::Paragraph,
-                        RichText::from_plain(self.locale.t("左栏内容…", "Left column…")),
-                    );
-                    let _ = self.store.create_block(
-                        &page_id,
-                        Some(col_r.id.clone()),
-                        None,
-                        BlockKind::Paragraph,
-                        RichText::from_plain(self.locale.t("右栏内容…", "Right column…")),
-                    );
+                let Some(idx) = self.active_blocks.iter().position(|b| b.id == block_id) else {
+                    return;
+                };
+                let original = self.active_blocks[idx].clone();
+                let mut converted = original.clone();
+                converted.kind = BlockKind::ColumnList;
+                converted.content = RichText::empty();
+                converted.updated_at = now_ms();
+                if self.store.upsert_block(&converted).is_err() {
+                    return;
                 }
+                let mut created_ids: Vec<Id> = Vec::new();
+                let build = (|| -> Result<(), String> {
+                    let col_l = self
+                        .store
+                        .create_block(
+                            &page_id,
+                            Some(block_id.clone()),
+                            None,
+                            BlockKind::Column { ratio: 0.5 },
+                            RichText::empty(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    created_ids.push(col_l.id.clone());
+                    let col_r = self
+                        .store
+                        .create_block(
+                            &page_id,
+                            Some(block_id.clone()),
+                            Some(&col_l.id),
+                            BlockKind::Column { ratio: 0.5 },
+                            RichText::empty(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    created_ids.push(col_r.id.clone());
+                    let p_l = self
+                        .store
+                        .create_block(
+                            &page_id,
+                            Some(col_l.id.clone()),
+                            None,
+                            BlockKind::Paragraph,
+                            RichText::from_plain(self.locale.t("左栏内容…", "Left column…")),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    created_ids.push(p_l.id.clone());
+                    let p_r = self
+                        .store
+                        .create_block(
+                            &page_id,
+                            Some(col_r.id.clone()),
+                            None,
+                            BlockKind::Paragraph,
+                            RichText::from_plain(self.locale.t("右栏内容…", "Right column…")),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    created_ids.push(p_r.id.clone());
+                    Ok(())
+                })();
+                if let Err(e) = build {
+                    // 子块创建失败：逆序清理已建子块并恢复原块，不推送半成品事务
+                    for id in created_ids.iter().rev() {
+                        let _ = self.store.delete_block(id);
+                    }
+                    let _ = self.store.upsert_block(&original);
+                    self.status_toast = Some(match self.locale {
+                        crate::i18n::Locale::ZhCn => format!("插入双栏布局失败：{e}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to insert columns: {e}"),
+                    });
+                    return;
+                }
+                self.active_blocks[idx] = converted;
+                let mut e = TextEdit::new("");
+                e.focused = true;
+                self.block_edits.insert(block_id.clone(), e);
                 self.load_page_view(&page_id);
                 self.push_blocks_tx("插入双栏布局", &before, &self.active_blocks, TxSource::User);
             }
@@ -913,7 +1010,7 @@ mod tests {
 
     #[test]
     fn backspace_merge_reparents_children_before_delete() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let page_id = st.active_page_id.clone().unwrap();
         let b0 = st.active_blocks[0].id.clone();
         let b1 = st
@@ -952,7 +1049,7 @@ mod tests {
 
     #[test]
     fn toggle_todo_and_indent_have_undo_redo_roundtrip() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let page_id = st.active_page_id.clone().unwrap();
         let b0 = st.active_blocks[0].id.clone();
         st.turn_block_into(&b0, BlockKind::Todo { checked: false }, true);
@@ -1005,7 +1102,7 @@ mod tests {
 
     #[test]
     fn columns_slash_command_parents_right_column_and_ask_ai_is_undoable() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let page_id = st.active_page_id.clone().unwrap();
         let b0 = st.active_blocks[0].id.clone();
         st.slash_menu = Some(SlashMenuState {
@@ -1067,7 +1164,7 @@ mod tests {
 
     #[test]
     fn backspace_on_non_editable_block_is_noop() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let b0 = st.active_blocks[0].id.clone();
         st.active_blocks[0].kind = BlockKind::Divider;
         let _ = st.store.upsert_block(&st.active_blocks[0]);

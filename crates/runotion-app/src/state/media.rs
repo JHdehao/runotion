@@ -415,20 +415,28 @@ impl AppState {
         self.enforce_image_cache_cap(None);
     }
 
-    /// 缓存条数硬上限：超出时淘汰未被保护的最新/任意无关条目
+    /// 缓存条数硬上限：超出时确定性地淘汰未被引用的条目（优先失败项，再按键名排序），
+    /// 绝不淘汰当前页面/预览仍引用的图片，否则渲染层只会永久停在 Loading 占位。
     fn enforce_image_cache_cap(&mut self, keep_key: Option<&str>) {
         if self.image_cache.len() <= MAX_IMAGE_CACHE_ENTRIES {
             return;
         }
+        let referenced = self.referenced_image_keys();
         let excess = self.image_cache.len() - MAX_IMAGE_CACHE_ENTRIES;
-        let victims: Vec<String> = self
+        let mut candidates: Vec<(u8, String)> = self
             .image_cache
-            .keys()
-            .filter(|k| Some(k.as_str()) != keep_key)
-            .take(excess)
-            .cloned()
+            .iter()
+            .filter(|(k, _)| Some(k.as_str()) != keep_key && !referenced.contains(*k))
+            .map(|(k, v)| {
+                let rank = match v {
+                    CachedImage::Failed(_) => 0,
+                    _ => 1,
+                };
+                (rank, k.clone())
+            })
             .collect();
-        for victim in victims {
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, victim) in candidates.into_iter().take(excess) {
             self.image_cache.remove(&victim);
         }
     }

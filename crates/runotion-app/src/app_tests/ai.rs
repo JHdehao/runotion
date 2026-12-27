@@ -9,7 +9,7 @@ use runotion_core::Store;
 
 #[test]
 fn ai_threads_persist_switch_and_delete() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     assert!(st.ai_threads.is_empty());
 
     // 第 1 段对话落库
@@ -52,7 +52,7 @@ fn ai_threads_persist_switch_and_delete() {
 
 #[test]
 fn ai_tool_trace_collapses_and_toggles_in_ui() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let pid = st.active_page_id.clone().unwrap();
     let args = serde_json::json!({
         "page_id": pid.as_str(),
@@ -99,7 +99,7 @@ fn ai_tool_trace_collapses_and_toggles_in_ui() {
 
 #[test]
 fn ai_settings_validates_persists_and_hot_swaps() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.open_ai_settings();
     assert!(st.ai_settings_open);
 
@@ -154,7 +154,7 @@ fn ai_input_focus_typing_markdown_and_sidebar_navigation() {
     };
 
     // 1. 全屏 AI Home：点击输入框可聚焦输入、不与侧栏抽屉冲突
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.nav_view = NavView::AiHome;
     st.ai_messages.push(crate::state::AiChatMessage {
         role: "assistant",
@@ -259,7 +259,7 @@ fn compact_model_label_ai_threads_toggle_hover_handles_and_recent_sidebar() {
     assert_eq!(compact_model_name(&r2), "Claude-Sonnet-4");
 
     // 2. 侧边栏「最近」快捷入口与无 emoji 检查 + 块手柄默认隐藏悬停才现
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     let p0 = st.pages[0].id.clone();
     let p1 = st.pages[1].id.clone();
     st.select_page(&p1);
@@ -424,7 +424,7 @@ fn compact_model_label_ai_threads_toggle_hover_handles_and_recent_sidebar() {
 
 #[test]
 fn ai_reply_insert_to_page_undo_and_copy_buttons_render() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.create_new_page(None);
     let orig_blocks = st.active_blocks.len();
 

@@ -100,17 +100,36 @@ pub(super) fn dispatch_rpc(
             match execute_tool(name, &args_str, &mut ctx) {
                 Ok(out) => {
                     if !recorder.is_empty() {
-                        if let Ok(Some((undo_json, redo_json))) = recorder.build_payloads(store) {
+                        let record_result = (|| -> Result<(), String> {
+                            let Some((undo_json, redo_json)) = recorder
+                                .build_payloads(store)
+                                .map_err(|e| format!("构建撤销事务失败：{e}"))?
+                            else {
+                                return Ok(());
+                            };
                             let summary = format!("MCP 工具：{name}");
-                            let _ = store.record_tx(
-                                TxSource::AiAgent {
-                                    thread_id: Id::new(),
-                                    summary: summary.clone(),
-                                },
-                                summary,
-                                undo_json,
-                                redo_json,
-                            );
+                            store
+                                .record_tx(
+                                    TxSource::AiAgent {
+                                        thread_id: Id::new(),
+                                        summary: summary.clone(),
+                                    },
+                                    summary,
+                                    undo_json,
+                                    redo_json,
+                                )
+                                .map_err(|e| format!("写入事务日志失败：{e}"))?;
+                            Ok(())
+                        })();
+                        if let Err(e) = record_result {
+                            let result = json!({
+                                "content": [{
+                                    "type": "text",
+                                    "text": format!("error: {e}"),
+                                }],
+                                "isError": true,
+                            });
+                            return (200, "OK", json_rpc_ok(req_id, result).to_string());
                         }
                         if let Some(cb) = on_write {
                             cb();
@@ -209,8 +228,9 @@ fn json_val_to_property_value(
         PropertyType::Number => v
             .as_f64()
             .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            .filter(|value| value.is_finite())
             .map(|value| PropertyValue::Number { value })
-            .ok_or_else(|| "expected number".to_string()),
+            .ok_or_else(|| "expected finite number".to_string()),
         PropertyType::Checkbox => match v {
             Value::Bool(value) => Ok(PropertyValue::Checkbox { value: *value }),
             Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -410,27 +430,65 @@ fn execute_extended_mcp_tool(
             };
 
             let mut recorder = ChangesetRecorder::default();
+            let mut created_page_id: Option<Id> = None;
+            type RowUpdateRollback = (Id, Option<String>, Vec<(Id, Option<PropertyValue>)>);
+            let mut update_rollback: Option<RowUpdateRollback> = None;
             let row_id = if let Some(rid) = requested_row {
                 recorder
                     .touch_page(store, &rid)
                     .map_err(|e| e.to_string())?;
                 recorder.note("更新数据库行");
+                let original_title = store.get_page(&rid).ok().map(|p| p.title);
+                let original_values = store
+                    .list_db_rows(&db_id)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|r| r.page.id == rid))
+                    .map(|r| r.values)
+                    .unwrap_or_default();
+                let mut applied_title = false;
+                let mut applied_pairs: Vec<(Id, Option<PropertyValue>)> = Vec::new();
+                let mut failure: Option<String> = None;
                 if let Some(title) = args.get("title").and_then(Value::as_str) {
-                    store
-                        .update_page(
-                            &rid,
-                            runotion_core::UpdatePagePatch {
-                                title: Some(title.to_string()),
-                                ..Default::default()
-                            },
-                        )
-                        .map_err(|e| format!("更新行标题失败：{e}"))?;
+                    match store.update_page(
+                        &rid,
+                        runotion_core::UpdatePagePatch {
+                            title: Some(title.to_string()),
+                            ..Default::default()
+                        },
+                    ) {
+                        Ok(_) => applied_title = true,
+                        Err(e) => failure = Some(format!("更新行标题失败：{e}")),
+                    }
                 }
-                for (pid, pv) in &pairs {
-                    store
-                        .set_row_value(&rid, pid, pv)
-                        .map_err(|e| e.to_string())?;
+                if failure.is_none() {
+                    for (pid, pv) in &pairs {
+                        match store.set_row_value(&rid, pid, pv) {
+                            Ok(()) => applied_pairs
+                                .push((pid.clone(), original_values.get(pid).cloned())),
+                            Err(e) => {
+                                failure = Some(format!("更新属性值失败：{e}"));
+                                break;
+                            }
+                        }
+                    }
                 }
+                if let Some(err) = failure {
+                    let rollback_err = rollback_row_update(
+                        store,
+                        &rid,
+                        if applied_title { original_title.clone() } else { None },
+                        &applied_pairs,
+                    );
+                    let suffix = rollback_err
+                        .map(|r| format!("；回滚失败：{r}"))
+                        .unwrap_or_default();
+                    return Err(format!("{err}{suffix}"));
+                }
+                update_rollback = Some((
+                    rid.clone(),
+                    if applied_title { original_title } else { None },
+                    applied_pairs,
+                ));
                 rid
             } else {
                 let title = args
@@ -441,26 +499,46 @@ fn execute_extended_mcp_tool(
                 let created = store
                     .create_db_row(&db_id, title, &pairs)
                     .map_err(|e| e.to_string())?;
-                recorder.record_created(&created.page.id);
+                let created_id = created.page.id.clone();
+                recorder.record_created(&created_id);
                 recorder.note("新建数据库行");
-                created.page.id
+                created_page_id = Some(created_id.clone());
+                created_id
             };
-            if let Some((undo_json, redo_json)) = recorder
-                .build_payloads(store)
-                .map_err(|e| format!("构建撤销事务失败：{e}"))?
-            {
-                let summary = "MCP 工具：upsert_database_row".to_string();
-                store
-                    .record_tx(
-                        TxSource::AiAgent {
-                            thread_id: Id::new(),
-                            summary: summary.clone(),
-                        },
-                        summary,
-                        undo_json,
-                        redo_json,
-                    )
-                    .map_err(|e| format!("写入事务日志失败：{e}"))?;
+            let record_result = (|| -> Result<(), String> {
+                if let Some((undo_json, redo_json)) = recorder
+                    .build_payloads(store)
+                    .map_err(|e| format!("构建撤销事务失败：{e}"))?
+                {
+                    let summary = "MCP 工具：upsert_database_row".to_string();
+                    store
+                        .record_tx(
+                            TxSource::AiAgent {
+                                thread_id: Id::new(),
+                                summary: summary.clone(),
+                            },
+                            summary,
+                            undo_json,
+                            redo_json,
+                        )
+                        .map_err(|e| format!("写入事务日志失败：{e}"))?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = record_result {
+                let rollback_note = if let Some(cid) = created_page_id {
+                    match store.purge_page(&cid) {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("（回滚失败：{e}）"),
+                    }
+                } else if let Some((rid, original_title, applied_pairs)) = update_rollback {
+                    rollback_row_update(store, &rid, original_title, &applied_pairs)
+                        .map(|e| format!("（回滚失败：{e}）"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                return Err(format!("{err}{rollback_note}"));
             }
             if let Some(cb) = on_write {
                 cb();
@@ -515,6 +593,37 @@ fn execute_extended_mcp_tool(
         })()),
         _ => None,
     }
+}
+
+/// 回滚 upsert_database_row 更新分支已应用的标题/属性写入，返回首个回滚错误
+fn rollback_row_update(
+    store: &SqliteStore,
+    row_id: &Id,
+    original_title: Option<String>,
+    applied_pairs: &[(Id, Option<PropertyValue>)],
+) -> Option<String> {
+    let mut first_err: Option<String> = None;
+    for (pid, old) in applied_pairs.iter().rev() {
+        let restore = old.clone().unwrap_or(PropertyValue::Empty);
+        if let Err(e) = store.set_row_value(row_id, pid, &restore)
+            && first_err.is_none()
+        {
+            first_err = Some(e.to_string());
+        }
+    }
+    if let Some(title) = original_title
+        && let Err(e) = store.update_page(
+            row_id,
+            runotion_core::UpdatePagePatch {
+                title: Some(title),
+                ..Default::default()
+            },
+        )
+        && first_err.is_none()
+    {
+        first_err = Some(e.to_string());
+    }
+    first_err
 }
 
 pub(super) fn json_rpc_ok(id: Value, result: Value) -> Value {

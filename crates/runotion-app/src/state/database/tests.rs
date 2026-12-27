@@ -5,7 +5,7 @@ use runotion_core::{DbViewType, PropertyType, PropertyValue, Store};
 
 #[test]
 fn peek_noop_close_preserves_precision_and_date_range() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
     let props = st.store.list_db_properties(&db_id).unwrap();
@@ -113,7 +113,7 @@ fn peek_noop_close_preserves_precision_and_date_range() {
 
 #[test]
 fn move_card_to_ungrouped_lane_clears_status() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
     let board = st
@@ -158,7 +158,7 @@ fn move_card_to_ungrouped_lane_clears_status() {
 
 #[test]
 fn create_row_in_ungrouped_lane_does_not_store_sentinel() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
     let board = st
@@ -204,7 +204,7 @@ fn create_row_in_ungrouped_lane_does_not_store_sentinel() {
 
 #[test]
 fn row_peek_caches_row_values_and_refreshes_after_cell_write() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
     let row_id = st.store.list_db_rows(&db_id).unwrap()[0].page.id.clone();
@@ -234,7 +234,7 @@ fn row_peek_caches_row_values_and_refreshes_after_cell_write() {
 fn db_view_filter_and_sort_persistence_patches_only_target_rule() {
     use runotion_core::{FilterOp, FilterRule, SortDirection, SortRule};
 
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
     let view_id = st.active_db_view().unwrap().id.clone();
@@ -310,7 +310,7 @@ fn db_view_filter_and_sort_persistence_patches_only_target_rule() {
 
 #[test]
 fn cycling_column_type_migrates_existing_row_values() {
-    let mut st = AppState::new_in_memory();
+    let mut st = AppState::new_in_memory().unwrap();
     st.apply_template("projects_tasks");
     let db_id = st.active_page_id.clone().unwrap();
     let props = st.store.list_db_properties(&db_id).unwrap();

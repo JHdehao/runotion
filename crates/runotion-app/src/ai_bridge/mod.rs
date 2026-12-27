@@ -883,25 +883,44 @@ impl AppState {
                     .find(|l| !l.is_empty())
                     .unwrap_or("")
                     .to_string();
-                if !first_line.is_empty() {
-                    let val = PropertyValue::Text {
-                        value: first_line.clone(),
-                    };
-                    let _ = self.store.set_row_value(&row_id, &property_id, &val);
-                    if let Some(peek) = &mut self.row_peek
-                        && peek.row_id == row_id
-                    {
-                        peek.prop_edits
-                            .insert(property_id.clone(), rune::TextEdit::new(&first_line));
+                match result {
+                    Err(e) => {
+                        // 失败/取消路径即使收到部分流式文本也不落盘，保留错误提示
+                        self.status_toast = Some(format!("AI 自动填充失败：{e}"));
                     }
-                    self.refresh_row_peek_values();
-                    if self.active_page_id.as_ref() == Some(&database_id) {
-                        self.reload_active_database();
+                    Ok(_) if first_line.is_empty() => {
+                        self.status_toast = Some("AI 自动填充未返回有效内容".to_string());
                     }
-                    self.rebuild_inline_db_cache();
-                    self.status_toast = Some("✦ AI 自动填充已完成".to_string());
-                } else if let Err(e) = result {
-                    self.status_toast = Some(format!("AI 自动填充失败：{e}"));
+                    Ok(_) => {
+                        let val = PropertyValue::Text {
+                            value: first_line.clone(),
+                        };
+                        match self.store.set_row_value(&row_id, &property_id, &val) {
+                            Ok(()) => {
+                                if let Some(peek) = &mut self.row_peek
+                                    && peek.row_id == row_id
+                                {
+                                    peek.prop_edits.insert(
+                                        property_id.clone(),
+                                        rune::TextEdit::new(&first_line),
+                                    );
+                                    peek.prop_baselines
+                                        .insert(property_id.clone(), first_line.clone());
+                                }
+                                self.refresh_row_peek_values();
+                                if self.active_page_id.as_ref() == Some(&database_id) {
+                                    self.reload_active_database();
+                                }
+                                self.rebuild_inline_db_cache();
+                                self.status_toast =
+                                    Some("✦ AI 自动填充已完成".to_string());
+                            }
+                            Err(e) => {
+                                self.status_toast =
+                                    Some(format!("AI 自动填充保存失败：{e}"));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -921,7 +940,7 @@ mod tests {
 
     #[test]
     fn offline_chat_streams_into_message_and_history() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let before = st.ai_messages.len();
         st.send_ai_chat(Some("总结当前页"));
         assert_eq!(st.ai_messages.len(), before + 2);
@@ -935,7 +954,7 @@ mod tests {
 
     #[test]
     fn inline_draft_streams_then_accepts() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let bid = st.active_blocks[0].id.clone();
         st.open_inline_ai(&bid, "改写");
         st.trigger_inline_ai_preview(Some("润色"));
@@ -946,7 +965,7 @@ mod tests {
 
     #[test]
     fn agentic_write_refreshes_view_and_undo_rolls_back() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let pid = st.active_page_id.clone().unwrap();
         let n0 = st.active_blocks.len();
         let args = serde_json::json!({
@@ -999,7 +1018,7 @@ mod tests {
 
     #[test]
     fn finish_ai_run_error_updates_placeholder_persists_and_records_history() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         st.send_ai_chat(Some("初始化会话"));
         let thread_id = st.ai.thread_id.clone();
         st.ai_messages.push(AiChatMessage {
@@ -1047,7 +1066,7 @@ mod tests {
 
     #[test]
     fn starting_new_run_finishes_superseded_chat_run() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         st.send_ai_chat(Some("第一次请求"));
         st.ai_messages.push(AiChatMessage {
             role: "user",
@@ -1093,7 +1112,7 @@ mod tests {
 
     #[test]
     fn stale_run_events_are_ignored() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         st.send_ai_chat(Some("hi"));
         let last = st.ai_messages.last().unwrap().text.clone();
         st.apply_ai_event(999, runotion_agent::events::run_error("x", "http"));

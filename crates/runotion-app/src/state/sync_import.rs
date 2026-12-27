@@ -43,6 +43,9 @@ impl AppState {
             self.import_status = Some("请输入本地 .md / .csv 文件或 Notion 导出文件夹路径".into());
             return;
         }
+        // 导入并切换页面会重载编辑器，先落盘主编辑器与 Peek 的未提交输入
+        self.flush_edits_to_store();
+        self.flush_peek_edits();
         match import_path(self.store.as_ref(), Path::new(&raw), None) {
             Ok(rep) => {
                 self.reload_sidebar();
@@ -68,6 +71,8 @@ impl AppState {
             self.import_status = Some("请先粘贴 Markdown 内容".into());
             return;
         }
+        self.flush_edits_to_store();
+        self.flush_peek_edits();
         match import_markdown_text(self.store.as_ref(), "", &md, None) {
             Ok((page, blocks)) => {
                 self.import_md_edit = TextEdit::new("");
@@ -108,6 +113,15 @@ impl AppState {
     }
 
     pub fn run_sync_now(&mut self) {
+        // 防止重入：同步进行中再次点击/调用会并发运行第二个同步任务并互相覆盖游标
+        if self.sync_in_progress {
+            self.sync_status = Some(
+                self.locale
+                    .t("同步已在进行中…", "Sync already in progress…")
+                    .to_string(),
+            );
+            return;
+        }
         self.flush_edits_to_store();
         self.flush_peek_edits();
         self.save_sync_config();
@@ -123,8 +137,12 @@ impl AppState {
             let mut cfg = self.sync_config.clone();
             let media_dir = crate::resolve_standard_data_dir().join("media");
             let spawned = rune::task::spawn("runotion-sync", move || {
-                let result = sync_once_with_media(store.as_ref(), &mut cfg, Some(&media_dir))
-                    .map_err(|e| e.to_string());
+                // 捕获线程内 panic 并转成 Err，确保 apply_sync_result 一定被调用以清除 in_progress
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sync_once_with_media(store.as_ref(), &mut cfg, Some(&media_dir))
+                        .map_err(|e| e.to_string())
+                }))
+                .unwrap_or_else(|_| Err("同步线程异常中止".to_string()));
                 dispatch(Box::new(move |s: &mut AppState| {
                     s.apply_sync_result(cfg, result);
                 }));
@@ -335,7 +353,7 @@ mod tests {
 
     #[test]
     fn apply_sync_result_flushes_pending_edits_before_refresh() {
-        let mut st = AppState::new_in_memory();
+        let mut st = AppState::new_in_memory().unwrap();
         let pid = st.active_page_id.clone().unwrap();
         let bid = st.active_blocks[0].id.clone();
         st.title_edit = TextEdit::new("同步期间输入的新标题");
