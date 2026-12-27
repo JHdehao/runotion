@@ -8,6 +8,7 @@ mod rich_blocks;
 
 pub use mobile_home::home_view;
 
+use crate::state::media::{CachedImage, find_cover_file_rel};
 use crate::state::{AiPanelMode, AppState, NavView};
 use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
@@ -17,7 +18,10 @@ use menus::{
     block_action_menu, inline_ai_bar, mobile_editor_accessory_bar, slash_menu_popover,
     wikilink_menu_popover,
 };
-use rune::{Cursor, El, Icon, ScrollSpec, col, el, row, text, text_input};
+use rune::{
+    Cursor, El, FileDialogOptions, Icon, ScrollSpec, SurfaceFit, Tx, col, el, row, text,
+    text_input,
+};
 use runotion_core::{BlockKind, Page, PageCover, PageKind};
 
 pub fn page_workspace_view(
@@ -37,15 +41,29 @@ pub fn page_workspace_view(
     let typo = PageTypography::from_style(&page.style);
 
     let cover_el = page.cover.as_ref().map(|cov| {
-        let fill = match cov {
-            PageCover::Gradient { id } | PageCover::Color { token: id } => t.cover_fill(id),
-            PageCover::File { .. } => t.cover_warm_b,
-        };
-        el().key("page-cover")
-            .w_full()
-            .h(if m.is_mobile() { 110.0 } else { 156.0 })
-            .fill(fill)
-            .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        let cover_h = if m.is_mobile() { 110.0 } else { 156.0 };
+        match cov {
+            PageCover::Gradient { id } | PageCover::Color { token: id } => el()
+                .key("page-cover")
+                .w_full()
+                .h(cover_h)
+                .fill(t.cover_fill(id))
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border),
+            PageCover::File { file_id, .. } => {
+                let mut base = el()
+                    .key("page-cover")
+                    .w_full()
+                    .h(cover_h)
+                    .fill(t.cover_warm_b)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], t.border);
+                if let Some(rel) = find_cover_file_rel(file_id)
+                    && let Some(CachedImage::Loaded { pixels, .. }) = s.image_cache.get(&rel)
+                {
+                    base = base.pixels_fit(pixels, SurfaceFit::Fill);
+                }
+                base
+            }
+        }
     });
 
     let h_pad = m.content_h_pad(page.style.full_width);
@@ -100,6 +118,38 @@ pub fn page_workspace_view(
         ))
         .child(
             row()
+                .key("btn-upload-cover")
+                .h(26.0)
+                .px(8.0)
+                .gap(5.0)
+                .radius(radius::SM)
+                .center_y()
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    let opts = FileDialogOptions {
+                        title: st
+                            .locale
+                            .t("选择页面封面图片", "Choose Cover Image")
+                            .to_string(),
+                        ..Default::default()
+                    }
+                    .filter("Images", &["png", "jpg", "jpeg", "webp"]);
+                    tx.open_file(opts, |st: &mut AppState, res, _| {
+                        if let Ok(Some(path)) = res {
+                            st.set_active_cover_image(&path);
+                        }
+                    });
+                })
+                .child(ic(&icons::IMAGE, sz::DESK_SM, t.ink_muted))
+                .child(
+                    text(s.locale.t("封面图", "Cover Image"))
+                        .font(ui_ty::CAPTION)
+                        .color(t.ink_muted),
+                ),
+        )
+        .child(
+            row()
                 .key("btn-page-ask-ai")
                 .h(26.0)
                 .px(9.0)
@@ -116,7 +166,9 @@ pub fn page_workspace_view(
                 })
                 .child(ic(&icons::SPARKLE, sz::DESK_SM, t.ai_accent))
                 .child(text("Ask AI").font(ui_ty::CAPTION).color(t.ai_accent)),
-        );
+        )
+        .child(el().grow(1.0))
+        .child(inline_format_toolbar(s, t));
 
     // 页面大图标 + 标题直编（桌面端左缘与正文块严格齐平：gutter = 46px；手机端去桌面杂项按钮保持纯净阅读态）
     let gutter_pl = if m.is_mobile() { 0.0 } else { 46.0 };
@@ -156,10 +208,14 @@ pub fn page_workspace_view(
             }),
     );
 
-    // 块树正文流
+    // 块树正文流（跳过已被 ColumnList 双栏容器消费的子孙块）
     let flat = s.visible_flat_blocks();
+    let column_owned_ids = blocks::collect_column_descendant_ids(&s.active_blocks);
     let mut blocks_col = col().w_full().pt(12.0).gap(2.0);
     for item in &flat {
+        if column_owned_ids.contains(&item.block_id) {
+            continue;
+        }
         if let Some(block) = s.active_blocks.iter().find(|b| b.id == item.block_id) {
             blocks_col = blocks_col.child(render_block_row(s, block, item, &typo, t, m));
 
@@ -278,6 +334,53 @@ pub fn page_workspace_view(
     root
 }
 
+
+fn inline_format_toolbar(s: &AppState, t: &NotionTheme) -> El {
+    let fmt_btn = |key: &'static str, label: &'static str, marker: &'static str, help: &'static str| {
+        el().key(key)
+            .h(24.0)
+            .px(7.0)
+            .radius(radius::XS)
+            .center()
+            .fill(t.surface_subtle)
+            .border(1.0, t.border)
+            .hover(t.hover)
+            .cursor(Cursor::Pointer)
+            .help(help)
+            .on_press(move |st: &mut AppState| {
+                let _ = st.toggle_inline_format(marker);
+            })
+            .child(text(label).font(ui_ty::MICRO).color(t.ink_secondary))
+    };
+    row()
+        .key("inline-fmt-toolbar")
+        .gap(4.0)
+        .center_y()
+        .child(fmt_btn(
+            "fmt-bold",
+            "B",
+            "**",
+            s.locale.t("加粗 (⌘B / Ctrl+B)", "Bold (⌘B / Ctrl+B)"),
+        ))
+        .child(fmt_btn(
+            "fmt-italic",
+            "I",
+            "*",
+            s.locale.t("斜体 (⌘I / Ctrl+I)", "Italic (⌘I / Ctrl+I)"),
+        ))
+        .child(fmt_btn(
+            "fmt-code",
+            "</>",
+            "`",
+            s.locale.t("行内代码 (⌘E / Ctrl+E)", "Inline Code (⌘E / Ctrl+E)"),
+        ))
+        .child(fmt_btn(
+            "fmt-strike",
+            "S",
+            "~~",
+            s.locale.t("删除线 (⌘⇧S)", "Strikethrough (⌘⇧S)"),
+        ))
+}
 
 fn backlinks_panel(s: &AppState, t: &NotionTheme) -> El {
     let count = s.active_backlinks.len();

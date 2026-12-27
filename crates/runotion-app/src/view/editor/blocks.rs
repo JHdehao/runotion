@@ -1,7 +1,9 @@
 //! 编辑器逐块渲染与拖拽排序交互（桌面手柄、蓝线落点、块正文分发）
 
 use super::image::render_image_block;
-use super::rich_blocks::{render_math_block, render_mermaid_block, render_simple_table_block};
+use super::rich_blocks::{
+    render_file_block, render_math_block, render_mermaid_block, render_simple_table_block,
+};
 use crate::state::AppState;
 use crate::state::drag_reorder::BlockDragPayload;
 use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
@@ -10,6 +12,25 @@ use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, col, el, row, text, text_input};
 use runotion_core::editor_ops::{DropPlacement, FlatBlockItem};
 use runotion_core::{Block, BlockKind, Id};
+use std::collections::HashSet;
+
+/// 收集属于 `BlockKind::ColumnList` 内部的子孙块 ID（由双栏容器直接渲染，主列表跳过防重复）
+pub(super) fn collect_column_descendant_ids(blocks: &[Block]) -> HashSet<Id> {
+    let mut owned = HashSet::new();
+    let mut queue: Vec<Id> = blocks
+        .iter()
+        .filter(|b| matches!(b.kind, BlockKind::ColumnList))
+        .map(|b| b.id.clone())
+        .collect();
+    while let Some(pid) = queue.pop() {
+        for b in blocks {
+            if b.parent_block_id.as_ref() == Some(&pid) && owned.insert(b.id.clone()) {
+                queue.push(b.id.clone());
+            }
+        }
+    }
+    owned
+}
 
 pub(super) fn render_block_row(
     s: &AppState,
@@ -469,6 +490,10 @@ fn render_block_body(
 
         BlockKind::Image { .. } => render_image_block(s, block, t, m),
 
+        BlockKind::File { .. } => render_file_block(s, block, t),
+
+        BlockKind::ColumnList => render_column_list_block(s, block, typo, t, m),
+
         BlockKind::SimpleTable { .. } => render_simple_table_block(s, block, t),
 
         BlockKind::Math { .. } => render_math_block(s, block, typo, t),
@@ -489,6 +514,67 @@ fn render_block_body(
     }
 }
 
+
+fn render_column_list_block(
+    s: &AppState,
+    list_block: &Block,
+    typo: &PageTypography,
+    t: &NotionTheme,
+    m: &LayoutMetrics,
+) -> El {
+    let mut columns: Vec<&Block> = s
+        .active_blocks
+        .iter()
+        .filter(|b| {
+            b.parent_block_id.as_ref() == Some(&list_block.id)
+                && matches!(b.kind, BlockKind::Column { .. })
+        })
+        .collect();
+    columns.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+
+    let mut container = if m.is_mobile() {
+        col().key(format!("col-list-{}", list_block.id)).w_full().my(6.0).gap(10.0)
+    } else {
+        row().key(format!("col-list-{}", list_block.id)).w_full().my(6.0).gap(14.0)
+    };
+
+    for col_blk in columns {
+        let ratio = match col_blk.kind {
+            BlockKind::Column { ratio } if ratio > 0.05 => ratio,
+            _ => 0.5,
+        };
+        let mut children: Vec<&Block> = s
+            .active_blocks
+            .iter()
+            .filter(|b| b.parent_block_id.as_ref() == Some(&col_blk.id))
+            .collect();
+        children.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+
+        let mut col_el = col()
+            .key(format!("col-pane-{}", col_blk.id))
+            .grow(ratio)
+            .shrink()
+            .min_w(0.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(radius::MD)
+            .fill(t.surface_subtle)
+            .border(1.0, t.border);
+
+        for child in children {
+            let dummy_item = FlatBlockItem {
+                block_id: child.id.clone(),
+                depth: 0,
+                list_index: None,
+                has_children: false,
+            };
+            col_el = col_el.child(render_block_body(s, child, &dummy_item, typo, t, m));
+        }
+        container = container.child(col_el);
+    }
+    container
+}
 
 fn block_text_input(
     s: &AppState,

@@ -1241,4 +1241,81 @@ mod tests {
         assert!(rt.find(&format!("ai-msg-copy-{msg_idx}")).is_some());
         assert!(rt.find(&format!("ai-msg-copy-code-{msg_idx}")).is_some());
     }
+
+    #[test]
+    fn inline_format_file_attachment_custom_cover_and_columns_e2e() {
+        use runotion_core::{BlockKind, Id, PageCover};
+
+        let mut st = AppState::new_in_memory();
+        st.create_new_page(None);
+        let b0 = st.active_blocks[0].id.clone();
+
+        // 1) 行内富文本格式化与切换剥离
+        if let Some(ed) = st.block_edits.get_mut(&b0) {
+            *ed = rune::TextEdit::new("核心摘要");
+        }
+        st.focused_block_id = Some(b0.clone());
+        assert!(st.toggle_inline_format("**"));
+        assert_eq!(st.active_blocks[0].content.plain_text(), "**核心摘要**");
+        assert!(st.toggle_inline_format("**"));
+        assert_eq!(st.active_blocks[0].content.plain_text(), "核心摘要");
+
+        // 2) 自定义图片封面（PageCover::File）
+        let tmp_cover = std::env::temp_dir().join(format!("runotion-cov-{}.png", Id::new()));
+        let png = rune::encode_png_rgba8(16, 16, &vec![120u8; 16 * 16 * 4]).unwrap();
+        std::fs::write(&tmp_cover, png).unwrap();
+        st.set_active_cover_image(&tmp_cover);
+        let cov_fid = match st.active_page().and_then(|p| p.cover.clone()) {
+            Some(PageCover::File { file_id, .. }) => Some(file_id),
+            _ => None,
+        };
+        assert!(cov_fid.is_some());
+
+        // 3) 文件附件块（BlockKind::File）
+        let tmp_doc = std::env::temp_dir().join(format!("runotion-att-{}.txt", Id::new()));
+        std::fs::write(&tmp_doc, b"hello attachment").unwrap();
+        st.insert_file_block_from_path(Some(&b0), &tmp_doc);
+        let file_blk = st
+            .active_blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::File { .. }))
+            .unwrap()
+            .clone();
+        let file_rel = file_blk.content.plain_text();
+        assert!(file_rel.starts_with("media/"));
+
+        // 4) `/columns` 双栏并排块
+        st.insert_block_after(Some(&file_blk.id), BlockKind::Paragraph, "/columns");
+        let col_host = st.active_blocks.last().unwrap().id.clone();
+        st.slash_menu = Some(crate::state::SlashMenuState {
+            block_id: col_host.clone(),
+            query: "columns".into(),
+            selected_idx: 0,
+        });
+        st.execute_slash_command("columns");
+        assert!(
+            st.active_blocks
+                .iter()
+                .filter(|b| matches!(b.kind, BlockKind::Column { .. }))
+                .count()
+                == 2
+        );
+
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("page-cover").is_some());
+        assert!(rt.find("inline-fmt-toolbar").is_some());
+        assert!(rt.find(&format!("file-blk-{}", file_blk.id)).is_some());
+        assert!(rt.find(&format!("col-list-{col_host}")).is_some());
+
+        // 清理临时测试文件与 media 副本
+        let _ = std::fs::remove_file(&tmp_cover);
+        let _ = std::fs::remove_file(&tmp_doc);
+        let _ = std::fs::remove_file(crate::resolve_standard_data_dir().join(&file_rel));
+        if let Some(fid) = cov_fid
+            && let Some(rel) = crate::state::media::find_cover_file_rel(&fid)
+        {
+            let _ = std::fs::remove_file(crate::resolve_standard_data_dir().join(rel));
+        }
+    }
 }

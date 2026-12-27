@@ -250,7 +250,18 @@ impl<'a> ExportCtx<'a> {
                     }
                 }
                 BlockKind::File { name, .. } => {
-                    out.push_str(&format!("{indent}- 📎 {name}\n\n"));
+                    let display = if name.trim().is_empty() {
+                        "attachment"
+                    } else {
+                        name.trim()
+                    };
+                    if let Some(asset_name) = self.copy_local_asset(&text) {
+                        out.push_str(&format!(
+                            "{indent}- 📎 [{display}]({asset_prefix}assets/{asset_name})\n\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("{indent}- 📎 {display}\n\n"));
+                    }
                 }
                 BlockKind::SimpleTable {
                     has_header_row,

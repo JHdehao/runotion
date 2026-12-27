@@ -182,15 +182,27 @@ pub fn sync_media_dir(
         .build()
         .new_agent();
 
-    // 收集工作区块中引用的所有 `media/<filename>`
+    // 收集工作区块中引用的所有 `media/<filename>`（含图片块与文件附件块）
     let mut referenced: HashSet<String> = HashSet::new();
     for p in store.list_all_active_pages()? {
         for b in store.list_blocks(&p.id)? {
-            if let BlockKind::Image { url: Some(u), .. } = &b.kind
-                && let Some(fname) = u.trim().strip_prefix("media/")
-                && is_safe_media_filename(fname)
-            {
-                referenced.insert(fname.to_string());
+            match &b.kind {
+                BlockKind::Image { url: Some(u), .. } => {
+                    if let Some(fname) = u.trim().strip_prefix("media/")
+                        && is_safe_media_filename(fname)
+                    {
+                        referenced.insert(fname.to_string());
+                    }
+                }
+                BlockKind::File { .. } => {
+                    let raw = b.content.plain_text();
+                    if let Some(fname) = raw.trim().strip_prefix("media/")
+                        && is_safe_media_filename(fname)
+                    {
+                        referenced.insert(fname.to_string());
+                    }
+                }
+                _ => {}
             }
         }
     }

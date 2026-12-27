@@ -6,6 +6,7 @@ pub mod editor;
 pub mod icons;
 pub mod markdown;
 pub mod overlays;
+mod shortcuts;
 pub mod sidebar;
 
 use crate::state::{AiPanelMode, AppState, NavView, TabTarget, WorkspaceTab};
@@ -13,7 +14,7 @@ use crate::theme::{NotionTheme, radius, ui_ty};
 use icons::{ic, sz};
 use crate::viewport::LayoutMetrics;
 use rune::tok::motion;
-use rune::{Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Tx, col, el, row, text};
+use rune::{Color, Cursor, Cx, Drag, El, Icon, Phase, Tx, col, el, row, text};
 
 /// 通用极简「侧栏方框」收起/展开图标（矢量 17px，复刻 Notion / macOS `[|  ]`）
 pub fn sidebar_toggle_icon(color: Color) -> El {
@@ -215,7 +216,7 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
-    base.on_key_preview(handle_global_key)
+    base.on_key_preview(shortcuts::handle_global_key)
 }
 
 fn desktop_shell(
@@ -724,212 +725,3 @@ fn mob_tab(
     item
 }
 
-fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
-    // 每次交互前同步脏编辑
-    st.flush_edits_to_store();
-
-    // 全局快捷键
-    if ev.is_command('k') {
-        if st.palette_open {
-            st.palette_open = false;
-        } else {
-            st.open_palette();
-        }
-        return true;
-    }
-    if ev.is_command('\\') {
-        st.sidebar_open = !st.sidebar_open;
-        return true;
-    }
-    if ev.is_command('t') {
-        st.open_blank_new_tab();
-        return true;
-    }
-    if ev.is_command('w')
-        && let Some(tid) = st.active_tab_id.clone()
-    {
-        st.close_tab(&tid);
-        return true;
-    }
-    if ev.is_command('j') {
-        st.ai_mode = if st.ai_mode == AiPanelMode::SidePanel {
-            AiPanelMode::Closed
-        } else {
-            AiPanelMode::SidePanel
-        };
-        return true;
-    }
-    if ev.is_command('z') {
-        if ev.mods.shift {
-            st.redo();
-        } else {
-            st.undo();
-        }
-        return true;
-    }
-
-    // `⌘K` 面板导航
-    if st.palette_open {
-        st.refresh_palette_search();
-        let len = st.palette_hits.len();
-        match ev.key {
-            Key::Escape => {
-                st.palette_open = false;
-                return true;
-            }
-            Key::Down if len > 0 => {
-                st.palette_idx = (st.palette_idx + 1) % len;
-                return true;
-            }
-            Key::Up if len > 0 => {
-                st.palette_idx = if st.palette_idx == 0 {
-                    len - 1
-                } else {
-                    st.palette_idx - 1
-                };
-                return true;
-            }
-            _ => return false,
-        }
-    }
-
-    // `/` 斜杠菜单导航
-    if st.slash_menu.is_some() {
-        let cmds = st.filtered_slash_commands();
-        let len = cmds.len();
-        match ev.key {
-            Key::Escape => {
-                st.slash_menu = None;
-                return true;
-            }
-            Key::Down if len > 0 => {
-                if let Some(m) = &mut st.slash_menu {
-                    m.selected_idx = (m.selected_idx + 1) % len;
-                }
-                return true;
-            }
-            Key::Up if len > 0 => {
-                if let Some(m) = &mut st.slash_menu {
-                    m.selected_idx = if m.selected_idx == 0 {
-                        len - 1
-                    } else {
-                        m.selected_idx - 1
-                    };
-                }
-                return true;
-            }
-            Key::Enter if len > 0 => {
-                let idx = st.slash_menu.as_ref().map(|m| m.selected_idx).unwrap_or(0);
-                if let Some(cmd) = cmds.get(idx) {
-                    st.execute_slash_command(cmd.id);
-                }
-                return true;
-            }
-            _ => {}
-        }
-    }
-
-    // Esc 依次关闭浮层
-    if ev.key == Key::Escape {
-        if st.page_menu.is_some() {
-            st.close_page_menu();
-            return true;
-        }
-        if st.ai_model_picker_open {
-            st.ai_model_picker_open = false;
-            return true;
-        }
-        if st.settings_open {
-            st.settings_open = false;
-            return true;
-        }
-        if st.sidebar_custom_open {
-            st.sidebar_custom_open = false;
-            return true;
-        }
-        if st.page_peek.is_some() {
-            st.close_page_peek();
-            return true;
-        }
-        if st.row_peek.is_some() {
-            st.close_row_peek();
-            return true;
-        }
-        if st.templates_open {
-            st.templates_open = false;
-            return true;
-        }
-        if st.import_sync_open {
-            st.import_sync_open = false;
-            return true;
-        }
-        if st.ai_settings_open {
-            st.ai_settings_open = false;
-            return true;
-        }
-        if st.ai_threads_drawer_open {
-            st.ai_threads_drawer_open = false;
-            return true;
-        }
-        if st.inline_ai.is_some() {
-            st.inline_ai = None;
-            return true;
-        }
-        if st.block_menu_id.is_some() {
-            st.block_menu_id = None;
-            return true;
-        }
-        if st.style_popover_open {
-            st.style_popover_open = false;
-            return true;
-        }
-        if st.trash_open {
-            st.trash_open = false;
-            return true;
-        }
-        if st.ai_mode != AiPanelMode::Closed {
-            st.ai_mode = AiPanelMode::Closed;
-            return true;
-        }
-    }
-
-    // 编辑器块级按键：仅在正文块实际聚焦且无浮层/AI 输入聚焦时生效，避免截胡 AI 输入框或弹窗的 Backspace/Tab
-    let modal_or_ai_focused = st.ai_input.focused
-        || st.title_edit.focused
-        || st.inline_ai.is_some()
-        || st.ai_settings_open
-        || st.ai_model_picker_open
-        || st.settings_open
-        || st.sidebar_custom_open
-        || st.page_menu.is_some()
-        || st.page_peek.is_some()
-        || st.import_sync_open
-        || st.templates_open
-        || st.row_peek.is_some();
-    if st.nav_view == NavView::Page
-        && !modal_or_ai_focused
-        && let Some(bid) = st.focused_block_id.clone()
-        && st.block_edits.get(&bid).is_some_and(|e| e.focused)
-    {
-        if matches!(&ev.key, Key::Text(s) if s == " ")
-            && !ev.mods.cmd
-            && !ev.mods.ctrl
-            && st
-                .block_edits
-                .get(&bid)
-                .is_some_and(|e| e.text.is_empty())
-        {
-            st.open_inline_ai(&bid, "空行 AI 写作");
-            return true;
-        }
-        if ev.key == Key::Backspace && !ev.mods.cmd && !ev.mods.ctrl {
-            return st.handle_backspace_at_start(&bid);
-        }
-        if ev.key == Key::Tab {
-            st.indent_block(&bid, ev.mods.shift);
-            return true;
-        }
-    }
-
-    false
-}

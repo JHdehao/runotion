@@ -1,9 +1,180 @@
 //! 编辑器进阶结构块视图：简易表格（SimpleTable）、数学公式（Math）、Mermaid 图表块
 
+use crate::i18n::Locale;
 use crate::state::AppState;
 use crate::theme::{NotionTheme, PageTypography, radius, ui_ty};
-use rune::{Cursor, El, TextEdit, col, el, row, text, text_input};
+use crate::view::icons::{self, ic, sz};
+use rune::{Cursor, El, FileDialogOptions, TextEdit, Tx, col, el, row, text, text_input};
 use runotion_core::{Block, BlockKind, Id};
+
+/// 渲染 `BlockKind::File`：本地文件附件卡片（支持原生文件选择、打开、更换与删除）
+pub(super) fn render_file_block(s: &AppState, block: &Block, t: &NotionTheme) -> El {
+    let BlockKind::File { name, .. } = &block.kind else {
+        return el();
+    };
+    let bid_pick = block.id.clone();
+    let bid_open = block.id.clone();
+    let bid_del = block.id.clone();
+    let rel = block.content.plain_text();
+    let has_file = !name.trim().is_empty() && !rel.trim().is_empty();
+
+    if !has_file {
+        return row()
+            .key(format!("file-empty-{}", block.id))
+            .w_full()
+            .my(6.0)
+            .px(14.0)
+            .py(12.0)
+            .gap(10.0)
+            .center_y()
+            .radius(radius::MD)
+            .fill(t.surface_subtle)
+            .border(1.0, t.border_strong)
+            .child(ic(&icons::FILE_TEXT, sz::DESK_ACTION, t.ink_secondary))
+            .child(
+                text(s.locale.t(
+                    "选择本地文件作为附件（支持拖入页面）",
+                    "Attach a local file (or drop onto the page)",
+                ))
+                .font(ui_ty::CAPTION)
+                .color(t.ink_secondary)
+                .grow(1.0)
+                .shrink(),
+            )
+            .child(
+                el().key(format!("file-pick-{}", block.id))
+                    .h(26.0)
+                    .px(10.0)
+                    .radius(radius::SM)
+                    .center()
+                    .fill(t.blue)
+                    .hover(t.blue_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                        let target_id = bid_pick.clone();
+                        let opts = FileDialogOptions {
+                            title: st
+                                .locale
+                                .t("选择本地文件附件", "Choose File Attachment")
+                                .to_string(),
+                            ..Default::default()
+                        };
+                        tx.open_file(opts, move |st: &mut AppState, res, _| match res {
+                            Ok(Some(path)) => st.set_block_file_from_path(&target_id, &path),
+                            Ok(None) => {}
+                            Err(e) => {
+                                st.status_toast = Some(match st.locale {
+                                    Locale::ZhCn => format!("无法打开文件选择器：{e}"),
+                                    Locale::EnUs => format!("Unable to open file picker: {e}"),
+                                });
+                            }
+                        });
+                    })
+                    .child(
+                        text(s.locale.t("选择文件…", "Choose File…"))
+                            .font(ui_ty::MICRO)
+                            .color(t.ink_inverse),
+                    ),
+            )
+            .child(
+                el().key(format!("file-del-{}", block.id))
+                    .size(24.0, 24.0)
+                    .radius(radius::XS)
+                    .center()
+                    .hover(t.hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| st.delete_block(&bid_del))
+                    .child(ic(&icons::CLOSE, sz::DESK_SM, t.ink_muted)),
+            );
+    }
+
+    row()
+        .key(format!("file-blk-{}", block.id))
+        .w_full()
+        .my(5.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(radius::MD)
+        .fill(t.surface_subtle)
+        .border(1.0, t.border)
+        .hover(t.hover)
+        .child(ic(&icons::FILE_TEXT, sz::DESK_ACTION, t.blue))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(name.as_str())
+                        .font(ui_ty::SIDEBAR_ACTIVE)
+                        .color(t.ink)
+                        .truncate(),
+                )
+                .child(
+                    text(rel.as_str())
+                        .font(ui_ty::MICRO)
+                        .color(t.ink_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            el().key(format!("file-open-{}", block.id))
+                .h(24.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.surface)
+                .border(1.0, t.border)
+                .hover(t.active)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState| st.open_file_block(&bid_open))
+                .child(text(s.locale.t("打开", "Open")).font(ui_ty::MICRO).color(t.ink)),
+        )
+        .child(
+            el().key(format!("file-replace-{}", block.id))
+                .h(24.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.surface)
+                .border(1.0, t.border)
+                .hover(t.active)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    let target_id = bid_pick.clone();
+                    let opts = FileDialogOptions {
+                        title: st.locale.t("更换附件文件", "Replace Attachment").to_string(),
+                        ..Default::default()
+                    };
+                    tx.open_file(opts, move |st: &mut AppState, res, _| {
+                        if let Ok(Some(path)) = res {
+                            st.set_block_file_from_path(&target_id, &path);
+                        }
+                    });
+                })
+                .child(
+                    text(s.locale.t("更换", "Replace"))
+                        .font(ui_ty::MICRO)
+                        .color(t.ink_secondary),
+                ),
+        )
+        .child(
+            el().key(format!("file-del-{}", block.id))
+                .h(24.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.surface)
+                .border(1.0, t.border)
+                .hover(t.danger_soft)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut AppState| st.delete_block(&bid_del))
+                .child(text(s.locale.t("删除", "Delete")).font(ui_ty::MICRO).color(t.danger)),
+        )
+}
 
 /// 渲染 `BlockKind::SimpleTable`：表头底色 + 单元格直编 + 底部行列增删控制条
 pub(super) fn render_simple_table_block(

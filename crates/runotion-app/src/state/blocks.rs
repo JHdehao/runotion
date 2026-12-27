@@ -10,6 +10,22 @@ use runotion_core::editor_ops::{
 use runotion_core::import::parse_markdown_to_blocks;
 use runotion_core::{Block, BlockKind, Id, RichText, Store, TxSource, now_ms, position};
 
+/// 对整段纯文本切换对称行内 Markdown 标记（如 `**`、`*`、`` ` ``、`~~`）
+pub fn toggle_markdown_wrap(text: &str, marker: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return format!("{marker}{marker}");
+    }
+    if trimmed.starts_with(marker)
+        && trimmed.ends_with(marker)
+        && trimmed.len() >= marker.len() * 2
+    {
+        let inner = &trimmed[marker.len()..trimmed.len() - marker.len()];
+        return inner.to_string();
+    }
+    format!("{marker}{trimmed}{marker}")
+}
+
 /// 从 Markdown 文本中提取首个围栏代码块正文（供 AI 回复「复制代码」按钮使用）
 pub fn extract_first_code_block(markdown: &str) -> Option<String> {
     let mut in_fence = false;
@@ -32,6 +48,39 @@ pub fn extract_first_code_block(markdown: &str) -> Option<String> {
 }
 
 impl AppState {
+    /// 对当前聚焦块应用/取消行内 Markdown 富文本样式（`**` / `*` / `` ` `` / `~~`），支持单步撤销
+    pub fn toggle_inline_format(&mut self, marker: &str) -> bool {
+        let Some(bid) = self.focused_block_id.clone() else {
+            return false;
+        };
+        let Some(block) = self.active_blocks.iter().find(|b| b.id == bid) else {
+            return false;
+        };
+        if !block.kind.is_text_editable() {
+            return false;
+        }
+        let Some(edit) = self.block_edits.get_mut(&bid) else {
+            return false;
+        };
+        let raw = edit.text.clone();
+        let next = toggle_markdown_wrap(&raw, marker);
+        if next == raw {
+            return false;
+        }
+        let before = self.active_blocks.clone();
+        *edit = TextEdit::new(&next);
+        edit.set_single_line(false);
+        edit.focused = true;
+        edit.set_caret(next.len());
+        if let Some(b) = self.active_blocks.iter_mut().find(|b| b.id == bid) {
+            b.content = RichText::from_plain(&next);
+            b.updated_at = now_ms();
+            let _ = self.store.upsert_block(b);
+        }
+        self.push_blocks_tx("行内样式格式化", &before, &self.active_blocks, TxSource::User);
+        true
+    }
+
     /// 将 AI 助手的 Markdown 回复解析为结构化块插入当前页面（支持单步 `⌘Z` 撤销）
     pub fn insert_markdown_reply_to_active_page(&mut self, markdown: &str) -> usize {
         self.flush_edits_to_store();
@@ -420,6 +469,57 @@ impl AppState {
                 );
                 self.image_path_edits
                     .insert(block_id.clone(), TextEdit::new(""));
+            }
+            "file" => {
+                self.turn_block_into(
+                    &block_id,
+                    BlockKind::File {
+                        file_id: None,
+                        name: String::new(),
+                    },
+                    true,
+                );
+            }
+            "columns" => {
+                self.slash_menu = None;
+                let Some(page_id) = self.active_page_id.clone() else {
+                    return;
+                };
+                let before = self.active_blocks.clone();
+                self.turn_block_into(&block_id, BlockKind::ColumnList, true);
+                if let (Ok(col_l), Ok(col_r)) = (
+                    self.store.create_block(
+                        &page_id,
+                        Some(block_id.clone()),
+                        None,
+                        BlockKind::Column { ratio: 0.5 },
+                        RichText::empty(),
+                    ),
+                    self.store.create_block(
+                        &page_id,
+                        Some(block_id.clone()),
+                        None,
+                        BlockKind::Column { ratio: 0.5 },
+                        RichText::empty(),
+                    ),
+                ) {
+                    let _ = self.store.create_block(
+                        &page_id,
+                        Some(col_l.id.clone()),
+                        None,
+                        BlockKind::Paragraph,
+                        RichText::from_plain(self.locale.t("左栏内容…", "Left column…")),
+                    );
+                    let _ = self.store.create_block(
+                        &page_id,
+                        Some(col_r.id.clone()),
+                        None,
+                        BlockKind::Paragraph,
+                        RichText::from_plain(self.locale.t("右栏内容…", "Right column…")),
+                    );
+                }
+                self.load_page_view(&page_id);
+                self.push_blocks_tx("插入双栏布局", &before, &self.active_blocks, TxSource::User);
             }
             "table" => {
                 let default_rows = vec![
