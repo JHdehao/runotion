@@ -70,6 +70,18 @@ echo "==> [1/5] Building librunotion_app.so ($TARGET, release)"
 export CC_aarch64_linux_android="$CC_PATH"
 export AR_aarch64_linux_android="$AR_PATH"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_PATH"
+# NDK r27 及更早版本默认仍按 4 KB 页对齐 ELF LOAD 段，仅靠 zipalign 不足以保证 16 KB 页设备运行
+NDK_MAJOR=""
+if [[ -f "$NDK_ROOT/source.properties" ]]; then
+  NDK_MAJOR="$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$NDK_ROOT/source.properties" | head -n 1 || true)"
+fi
+if [[ -z "$NDK_MAJOR" && "$(basename "$NDK_ROOT")" =~ ^([0-9]+) ]]; then
+  NDK_MAJOR="${BASH_REMATCH[1]}"
+fi
+if [[ "$NDK_MAJOR" =~ ^[0-9]+$ ]] && (( NDK_MAJOR <= 27 )); then
+  echo "==> NDK r${NDK_MAJOR}: 启用 16 KB ELF 段对齐链接参数"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS} }-C link-arg=-Wl,-z,max-page-size=16384"
+fi
 cargo build --release -p runotion-app --lib --target "$TARGET"
 
 TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
@@ -201,7 +213,8 @@ fi
   zip -q -0 "$WORK/unaligned.apk" "lib/$ABI/librunotion_app.so"
 )
 
-if "$BUILD_TOOLS/zipalign" 2>&1 | grep -Eq '(^|[[:space:]])-P([[:space:]]|<)'; then
+# zipalign 无参数调用会以非零状态打印用法；pipefail 下需 || true 才能让 grep 正确判定支持 -P
+if ("$BUILD_TOOLS/zipalign" 2>&1 || true) | grep -Eq '(^|[[:space:]])-P([[:space:]]|<)'; then
   "$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/unaligned.apk" "$WORK/aligned.apk"
 else
   "$BUILD_TOOLS/zipalign" -f 4 "$WORK/unaligned.apk" "$WORK/aligned.apk"
@@ -213,6 +226,24 @@ KEYSTORE_DIR="${RUNOTION_KEYSTORE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/runo
 KEYSTORE="$KEYSTORE_DIR/release-selfsigned.keystore"
 KEY_PASS_FILE="$KEYSTORE_DIR/release-selfsigned.pass"
 mkdir -p "$KEYSTORE_DIR"
+chmod 700 "$KEYSTORE_DIR"
+# 串行化密码与密钥对的首次创建，避免并发构建产生不匹配的半成品状态
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$KEYSTORE_DIR/.release-keystore.lock"
+  flock 9
+else
+  KEYSTORE_LOCK_DIR="$KEYSTORE_DIR/.release-keystore.lockdir"
+  LOCK_TRIES=0
+  until mkdir "$KEYSTORE_LOCK_DIR" 2>/dev/null; do
+    LOCK_TRIES=$((LOCK_TRIES + 1))
+    if (( LOCK_TRIES > 120 )); then
+      echo "ERROR: 等待 keystore 锁超时：$KEYSTORE_LOCK_DIR" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+  trap 'rmdir "$KEYSTORE_LOCK_DIR" 2>/dev/null || true' EXIT
+fi
 if [[ -z "${RUNOTION_KEYSTORE_PASSWORD:-}" ]]; then
   if [[ -f "$KEY_PASS_FILE" ]]; then
     RUNOTION_KEYSTORE_PASSWORD="$(<"$KEY_PASS_FILE")"
@@ -224,15 +255,21 @@ if [[ -z "${RUNOTION_KEYSTORE_PASSWORD:-}" ]]; then
     (umask 077; printf '%s' "$RUNOTION_KEYSTORE_PASSWORD" >"$KEY_PASS_FILE")
   fi
 fi
+if [[ -f "$KEY_PASS_FILE" ]]; then
+  chmod 600 "$KEY_PASS_FILE"
+fi
 export RUNOTION_KEYSTORE_PASSWORD
 if [[ ! -f "$KEYSTORE" ]]; then
-  keytool -genkeypair -noprompt \
+  (umask 077; keytool -genkeypair -noprompt \
     -keystore "$KEYSTORE" \
     -storepass:env RUNOTION_KEYSTORE_PASSWORD \
     -keypass:env RUNOTION_KEYSTORE_PASSWORD \
     -alias runotion \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Runotion Open Source,O=Runotion,C=SG" >/dev/null 2>&1
+    -dname "CN=Runotion Open Source,O=Runotion,C=SG" >/dev/null 2>&1)
+fi
+if [[ -f "$KEYSTORE" ]]; then
+  chmod 600 "$KEYSTORE"
 fi
 
 "$BUILD_TOOLS/apksigner" sign \
