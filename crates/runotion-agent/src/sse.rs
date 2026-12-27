@@ -11,11 +11,25 @@ pub struct SseEvent {
     pub data: String,
 }
 
+/// 单行 SSE 最大缓冲字节数：防止无换行的恶意/异常流无限增长直至 OOM。
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// 单个事件累计 `data` 最大字节数（多行 `data:` 总和）。
+pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 pub struct SseParser {
     buf: Vec<u8>,
     event: Option<String>,
     data: Vec<String>,
+    data_bytes: usize,
+    /// 正在丢弃一条超长行，直到遇到下一个换行符
+    skipping_line: bool,
+    /// 被丢弃的超长行以 `\r` 结束时，下一块开头的 `\n` 需要吞掉
+    skip_after_cr: bool,
+    /// 上一块以 `\r` 结束（可能属于 `\r\n`），下一块开头的 `\n` 需要吞掉
+    pending_cr: bool,
+    /// 当前事件累计 data 超限，丢弃至空行
+    dropping_event: bool,
 }
 
 impl SseParser {
@@ -23,41 +37,81 @@ impl SseParser {
         Self::default()
     }
 
+    fn reset_data(&mut self) {
+        self.data.clear();
+        self.data_bytes = 0;
+    }
+
     /// 喂入任意字节块，返回本块内完成的所有事件（空行分隔一帧）。
     /// 规则：`:` 开头为注释（keep-alive）忽略；无 data 行的空帧不产出；未知字段（`id:`/`retry:`）忽略。
+    /// 超长行（> [`MAX_LINE_BYTES`]）被丢弃至行尾；单事件 `data` 超过 [`MAX_EVENT_BYTES`] 时丢弃该帧。
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        let mut start = 0usize;
-        let mut i = 0usize;
-        while i < self.buf.len() {
-            match self.buf[i] {
-                b'\n' => {
-                    let line = String::from_utf8_lossy(&self.buf[start..i]).into_owned();
-                    self.handle_line(line, &mut out);
-                    i += 1;
-                    start = i;
-                }
-                b'\r' => {
-                    if i + 1 < self.buf.len() {
-                        let line = String::from_utf8_lossy(&self.buf[start..i]).into_owned();
-                        self.handle_line(line, &mut out);
-                        if self.buf[i + 1] == b'\n' {
-                            i += 2;
-                        } else {
-                            i += 1;
-                        }
-                        start = i;
-                    } else {
-                        // `\r` 位于块末尾：等下一块判断是否为 `\r\n`
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if rest[0] == b'\n' {
+                    rest = &rest[1..];
+                    if rest.is_empty() {
                         break;
                     }
                 }
-                _ => i += 1,
             }
-        }
-        if start > 0 {
-            self.buf.drain(..start);
+            if self.skip_after_cr {
+                self.skip_after_cr = false;
+                if rest[0] == b'\n' {
+                    rest = &rest[1..];
+                    if rest.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if self.skipping_line {
+                let Some(pos) = rest.iter().position(|&b| b == b'\n' || b == b'\r') else {
+                    break;
+                };
+                let delim = rest[pos];
+                rest = &rest[pos + 1..];
+                self.skipping_line = false;
+                if delim == b'\r' {
+                    if rest.is_empty() {
+                        self.skip_after_cr = true;
+                    } else if rest[0] == b'\n' {
+                        rest = &rest[1..];
+                    }
+                }
+                continue;
+            }
+            let Some(pos) = rest.iter().position(|&b| b == b'\n' || b == b'\r') else {
+                if self.buf.len().saturating_add(rest.len()) > MAX_LINE_BYTES {
+                    self.buf.clear();
+                    self.skipping_line = true;
+                } else {
+                    self.buf.extend_from_slice(rest);
+                }
+                break;
+            };
+            let segment = &rest[..pos];
+            if self.buf.len().saturating_add(segment.len()) > MAX_LINE_BYTES {
+                self.buf.clear();
+                self.skipping_line = true;
+                rest = &rest[pos..];
+                continue;
+            }
+            self.buf.extend_from_slice(segment);
+            let line = String::from_utf8_lossy(&self.buf).into_owned();
+            self.buf.clear();
+            self.handle_line(line, &mut out);
+            let delim = rest[pos];
+            rest = &rest[pos + 1..];
+            if delim == b'\r' {
+                if rest.is_empty() {
+                    self.pending_cr = true;
+                } else if rest[0] == b'\n' {
+                    rest = &rest[1..];
+                }
+            }
         }
         out
     }
@@ -67,25 +121,41 @@ impl SseParser {
         let flushed = self.push(b"\n");
         if let Some(ev) = flushed.into_iter().last() {
             self.event = None;
-            self.data.clear();
+            self.reset_data();
+            self.dropping_event = false;
             return Some(ev);
+        }
+        if self.dropping_event {
+            self.event = None;
+            self.reset_data();
+            self.dropping_event = false;
+            return None;
         }
         if self.data.is_empty() {
             self.event = None;
             return None;
         }
         let data = std::mem::take(&mut self.data).join("\n");
+        self.data_bytes = 0;
         let event = self.event.take();
         Some(SseEvent { event, data })
     }
 
     fn handle_line(&mut self, line: String, out: &mut Vec<SseEvent>) {
         if line.is_empty() {
+            self.skipping_line = false;
+            if self.dropping_event {
+                self.dropping_event = false;
+                self.event = None;
+                self.reset_data();
+                return;
+            }
             if !self.data.is_empty() {
                 out.push(SseEvent {
                     event: self.event.take(),
                     data: std::mem::take(&mut self.data).join("\n"),
                 });
+                self.data_bytes = 0;
             } else {
                 self.event = None;
             }
@@ -100,8 +170,21 @@ impl SseParser {
         };
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
-            "event" => self.event = Some(value.to_string()),
-            "data" => self.data.push(value.to_string()),
+            "event" => {
+                if !self.dropping_event {
+                    self.event = Some(value.to_string());
+                }
+            }
+            "data" if !self.dropping_event => {
+                if self.data_bytes.saturating_add(value.len()) > MAX_EVENT_BYTES {
+                    self.dropping_event = true;
+                    self.event = None;
+                    self.reset_data();
+                } else {
+                    self.data_bytes = self.data_bytes.saturating_add(value.len() + 1);
+                    self.data.push(value.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -210,6 +293,27 @@ mod tests {
         assert_eq!(ev.event.as_deref(), Some("message_stop"));
         assert_eq!(ev.data, "{\"type\":\"message_stop\"}");
         assert!(p.finish().is_none());
+    }
+
+    #[test]
+    fn oversized_line_is_discarded_and_parser_recovers() {
+        let mut p = SseParser::new();
+        let huge = vec![b'a'; MAX_LINE_BYTES + 64];
+        assert!(p.push(&huge).is_empty());
+        assert!(p.buf.len() <= MAX_LINE_BYTES);
+        let out = feed(&mut p, b"\n\ndata: ok\n\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, "ok");
+    }
+
+    #[test]
+    fn oversized_event_data_is_dropped_without_panicking() {
+        let mut p = SseParser::new();
+        let line = format!("data: {}\n", "x".repeat(MAX_EVENT_BYTES + 1));
+        assert!(p.push(line.as_bytes()).is_empty());
+        let out = feed(&mut p, b"\ndata: next\n\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, "next");
     }
 
     #[test]

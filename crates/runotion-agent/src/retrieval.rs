@@ -6,7 +6,7 @@ use crate::agent::RunScope;
 use crate::error::AgentResult;
 use runotion_core::{Id, SearchHit, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// 一条溯源引用（UI 渲染为可点击跳页的 Citation 卡片）
@@ -359,13 +359,12 @@ fn embed_rerank(
     query: &str,
     lists: &[Vec<Citation>],
 ) -> Option<Vec<Citation>> {
-    let mut seen: Vec<(Id, Option<Id>)> = Vec::new();
+    let mut seen: HashSet<(Id, Option<Id>)> = HashSet::new();
     let mut candidates: Vec<Citation> = Vec::new();
     for list in lists {
         for cite in list {
             let key = (cite.page_id.clone(), cite.block_id.clone());
-            if !seen.contains(&key) {
-                seen.push(key);
+            if seen.insert(key) {
                 candidates.push(cite.clone());
             }
         }
@@ -408,7 +407,7 @@ impl Retriever for HybridRetriever {
     /// 实现要求：
     /// 1. 召回路 A：`store.search(query, limit*2)`；召回路 B：每个 `extract_keywords` 关键词各 `store.search(kw, limit)`；
     /// 2. `RunScope::CurrentPage(page_id)` 时额外加一路：该页前 12 个非空文本块（block_id 填块 ID，snippet 截 160 字符），
-    ///    且该路置于融合列表首位以保证当前页上下文必然入选；
+    ///    融合后仍为本页保留至少 `min(本页块数, ceil(limit/2))` 个槽位，保证当前页上下文必然入选；
     /// 3. 有 embedder 时对融合候选的 `title + snippet` 做向量相似度重排作为额外一路再 RRF；embedder 出错静默降级为纯词法；
     /// 4. 返回 `rrf_fuse(..., self.rrf_k, limit)`；snippet 统一按字符（非字节）截断到 160。
     fn retrieve(
@@ -422,6 +421,7 @@ impl Retriever for HybridRetriever {
             return Ok(Vec::new());
         }
         let mut lists: Vec<Vec<Citation>> = Vec::new();
+        let mut current_page_list: Option<Vec<Citation>> = None;
 
         if let RunScope::CurrentPage(page_id) = scope
             && let Ok(page) = store.get_page(page_id)
@@ -443,7 +443,8 @@ impl Retriever for HybridRetriever {
                     score: 0.0,
                 });
             }
-            lists.push(page_list);
+            lists.push(page_list.clone());
+            current_page_list = Some(page_list);
         }
 
         let hits = store.search(query, limit.saturating_mul(2))?;
@@ -463,7 +464,43 @@ impl Retriever for HybridRetriever {
             lists.push(ranked);
         }
 
-        Ok(rrf_fuse(&lists, self.rrf_k, limit))
+        let mut fused = rrf_fuse(&lists, self.rrf_k, limit);
+        if let Some(page_list) = current_page_list
+            && !page_list.is_empty()
+        {
+            let same = |a: &Citation, b: &Citation| {
+                a.page_id == b.page_id && a.block_id == b.block_id
+            };
+            let reserve = page_list.len().min(limit.div_ceil(2).max(1));
+            let mut selected: Vec<Citation> = Vec::with_capacity(limit);
+            for cite in page_list.iter().take(reserve) {
+                if selected.len() >= limit {
+                    break;
+                }
+                if selected.iter().any(|s| same(s, cite)) {
+                    continue;
+                }
+                let mut chosen = fused
+                    .iter()
+                    .find(|c| same(c, cite))
+                    .cloned()
+                    .unwrap_or_else(|| cite.clone());
+                if chosen.score == 0.0 {
+                    chosen.score = 1.0 / (self.rrf_k + 1.0);
+                }
+                selected.push(chosen);
+            }
+            for cite in fused {
+                if selected.len() >= limit {
+                    break;
+                }
+                if !selected.iter().any(|s| same(s, &cite)) {
+                    selected.push(cite);
+                }
+            }
+            fused = selected;
+        }
+        Ok(fused)
     }
 }
 
@@ -668,5 +705,25 @@ mod tests {
         for c in results {
             assert!(c.snippet.chars().count() <= 160);
         }
+    }
+
+    #[test]
+    fn current_page_reserves_slots_when_query_only_matches_other_pages() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let current = create_page(&store, "当前页");
+        for i in 0..4 {
+            add_block(&store, &current, &format!("current block {i}"));
+        }
+        let other = create_page(&store, "Other");
+        for i in 0..8 {
+            add_block(&store, &other, &format!("needle unique {i}"));
+        }
+        let retriever = HybridRetriever::default();
+        let results = retriever
+            .retrieve(&store, "needle", &RunScope::CurrentPage(current.clone()), 2)
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].page_id, current);
+        assert!(results.iter().any(|c| c.page_id == other));
     }
 }

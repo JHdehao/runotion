@@ -137,38 +137,143 @@ impl ChangesetRecorder {
     }
 }
 
-/// 应用撤销/重做载荷，返回受影响页面 ID（UI 据此刷新侧栏与当前页）
+/// 应用撤销/重做载荷，返回受影响页面 ID（UI 据此刷新侧栏与当前页）。
+///
+/// `_fallback_page_id` 仅为兼容既有调用方保留：旧版 `Vec<Block>` 载荷的页面归属完全取自
+/// 载荷内块自身的 `page_id`，不再回落到 UI 当前页（避免空载荷误清空无关页面）。
 pub fn apply_tx_payload(
     store: &dyn Store,
     payload_json: &str,
-    fallback_page_id: Option<&Id>,
+    _fallback_page_id: Option<&Id>,
 ) -> AgentResult<Vec<Id>> {
-    if let Ok(cs) = serde_json::from_str::<ChangesetPayload>(payload_json) {
+    let value: serde_json::Value = serde_json::from_str(payload_json)?;
+    if value.is_object() {
+        if value.get("changeset_version").is_none() {
+            return Err(AgentError::Protocol(
+                "unsupported changeset payload: missing changeset_version".into(),
+            ));
+        }
+        let cs: ChangesetPayload = serde_json::from_value(value)?;
         if cs.changeset_version != CHANGESET_VERSION {
             return Err(AgentError::Protocol(format!(
                 "unsupported changeset version {}",
                 cs.changeset_version
             )));
         }
-        let mut affected = Vec::new();
+        return apply_changeset(store, &cs);
+    }
+    let blocks: Vec<Block> = serde_json::from_value(value)?;
+    let Some(first) = blocks.first() else {
+        return Err(AgentError::Protocol(
+            "legacy payload has no blocks; refusing to clear an arbitrary page".into(),
+        ));
+    };
+    let page_id = first.page_id.clone();
+    if blocks.iter().any(|b| b.page_id != page_id) {
+        return Err(AgentError::Protocol(
+            "legacy payload mixes blocks from multiple pages".into(),
+        ));
+    }
+    if store.list_blocks(&page_id)? != blocks {
+        store.replace_page_blocks(&page_id, &blocks)?;
+    }
+    Ok(vec![page_id])
+}
+
+/// 失败补偿动作（逆序执行，尽力恢复应用前的存储状态）
+#[derive(Debug)]
+enum Compensate {
+    /// 原本在回收站、被 `restore_pages` 恢复的页面 → 重新移入回收站
+    Retrash(Id),
+    /// 原本活跃、被 `trash_pages` 移入回收站的页面 → 恢复
+    RestorePage(Id),
+    /// 被 `pages` 改写的页面 → 恢复原标题与块列表
+    RestoreSnapshot {
+        page_id: Id,
+        title: String,
+        blocks: Vec<Block>,
+    },
+}
+
+fn validate_snapshot(snap: &PageSnapshot) -> AgentResult<()> {
+    let mut ids = std::collections::HashSet::with_capacity(snap.blocks.len());
+    for block in &snap.blocks {
+        if block.page_id != snap.page_id {
+            return Err(AgentError::Protocol(format!(
+                "changeset block {} belongs to page {}, expected {}",
+                block.id.as_str(),
+                block.page_id.as_str(),
+                snap.page_id.as_str()
+            )));
+        }
+        if !ids.insert(block.id.as_str()) {
+            return Err(AgentError::Protocol(format!(
+                "changeset has duplicate block id {}",
+                block.id.as_str()
+            )));
+        }
+    }
+    for block in &snap.blocks {
+        if let Some(parent) = &block.parent_block_id
+            && !ids.contains(parent.as_str())
+        {
+            return Err(AgentError::Protocol(format!(
+                "changeset block {} references missing parent {}",
+                block.id.as_str(),
+                parent.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 应用一组 ChangesetPayload：先全量前置校验，再执行；任何一步失败则补偿回滚，避免半回滚状态。
+fn apply_changeset(store: &dyn Store, cs: &ChangesetPayload) -> AgentResult<Vec<Id>> {
+    for id in &cs.restore_pages {
+        store.get_page(id)?;
+    }
+    for snap in &cs.pages {
+        store.get_page(&snap.page_id)?;
+        validate_snapshot(snap)?;
+    }
+    for id in &cs.trash_pages {
+        store.get_page(id)?;
+    }
+
+    let mut affected = Vec::new();
+    let mut undo_stack: Vec<Compensate> = Vec::new();
+    let apply = (|| -> AgentResult<()> {
         for id in &cs.restore_pages {
             if store.get_page(id)?.trashed_at.is_some() {
                 store.restore_page(id)?;
+                undo_stack.push(Compensate::Retrash(id.clone()));
             }
             affected.push(id.clone());
         }
         for snap in &cs.pages {
             let page = store.get_page(&snap.page_id)?;
-            if page.title != snap.title {
-                store.update_page(
-                    &snap.page_id,
-                    UpdatePagePatch {
-                        title: Some(snap.title.clone()),
-                        ..Default::default()
-                    },
-                )?;
+            let before_blocks = store.list_blocks(&snap.page_id)?;
+            let title_changed = page.title != snap.title;
+            let blocks_changed = before_blocks != snap.blocks;
+            if title_changed || blocks_changed {
+                undo_stack.push(Compensate::RestoreSnapshot {
+                    page_id: snap.page_id.clone(),
+                    title: page.title.clone(),
+                    blocks: before_blocks,
+                });
+                if title_changed {
+                    store.update_page(
+                        &snap.page_id,
+                        UpdatePagePatch {
+                            title: Some(snap.title.clone()),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                if blocks_changed {
+                    store.replace_page_blocks(&snap.page_id, &snap.blocks)?;
+                }
             }
-            store.replace_page_blocks(&snap.page_id, &snap.blocks)?;
             if !affected.contains(&snap.page_id) {
                 affected.push(snap.page_id.clone());
             }
@@ -176,21 +281,59 @@ pub fn apply_tx_payload(
         for id in &cs.trash_pages {
             if store.get_page(id)?.trashed_at.is_none() {
                 store.trash_page(id)?;
+                undo_stack.push(Compensate::RestorePage(id.clone()));
             }
             if !affected.contains(id) {
                 affected.push(id.clone());
             }
         }
-        return Ok(affected);
+        Ok(())
+    })();
+
+    if let Err(err) = apply {
+        if let Err(rollback_err) = compensate(store, undo_stack) {
+            return Err(AgentError::Protocol(format!(
+                "changeset apply failed: {err}; rollback failed: {rollback_err}"
+            )));
+        }
+        return Err(err);
     }
-    let blocks: Vec<Block> = serde_json::from_str(payload_json)?;
-    let page_id = blocks
-        .first()
-        .map(|b| b.page_id.clone())
-        .or_else(|| fallback_page_id.cloned())
-        .ok_or_else(|| AgentError::Protocol("legacy payload without page id".into()))?;
-    store.replace_page_blocks(&page_id, &blocks)?;
-    Ok(vec![page_id])
+    Ok(affected)
+}
+
+fn compensate(store: &dyn Store, undo_stack: Vec<Compensate>) -> AgentResult<()> {
+    for action in undo_stack.into_iter().rev() {
+        match action {
+            Compensate::RestoreSnapshot {
+                page_id,
+                title,
+                blocks,
+            } => {
+                let page = store.get_page(&page_id)?;
+                if page.title != title {
+                    store.update_page(
+                        &page_id,
+                        UpdatePagePatch {
+                            title: Some(title),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                store.replace_page_blocks(&page_id, &blocks)?;
+            }
+            Compensate::Retrash(id) => {
+                if store.get_page(&id)?.trashed_at.is_none() {
+                    store.trash_page(&id)?;
+                }
+            }
+            Compensate::RestorePage(id) => {
+                if store.get_page(&id)?.trashed_at.is_some() {
+                    store.restore_page(&id)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -268,8 +411,175 @@ mod tests {
     fn legacy_vec_block_payload_still_applies() {
         let store = SqliteStore::open_in_memory("t").unwrap();
         let a = page(&store, "A");
-        let affected = apply_tx_payload(&store, "[]", Some(&a)).unwrap();
-        assert_eq!(affected, vec![a]);
+        let block = store
+            .create_block(
+                &a,
+                None,
+                None,
+                BlockKind::Paragraph,
+                RichText::from_plain("legacy"),
+            )
+            .unwrap();
+        let payload = serde_json::to_string(&vec![block]).unwrap();
+        // 载荷自带 page_id 时才应用；fallback 参数不再参与页面归属判断
+        let affected = apply_tx_payload(&store, &payload, None).unwrap();
+        assert_eq!(affected, vec![a.clone()]);
+        assert_eq!(store.list_blocks(&a).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_legacy_payload_never_clears_fallback_page() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let a = page(&store, "A");
+        let active = page(&store, "B");
+        store
+            .create_block(
+                &a,
+                None,
+                None,
+                BlockKind::Paragraph,
+                RichText::from_plain("keep-a"),
+            )
+            .unwrap();
+        store
+            .create_block(
+                &active,
+                None,
+                None,
+                BlockKind::Paragraph,
+                RichText::from_plain("keep-active"),
+            )
+            .unwrap();
+
+        // 空旧版载荷（新建页首条编辑的 undo 快照）不得回落到当前页清空其块
+        assert!(apply_tx_payload(&store, "[]", Some(&active)).is_err());
         assert!(apply_tx_payload(&store, "[]", None).is_err());
+        assert_eq!(store.list_blocks(&a).unwrap().len(), 1);
+        assert_eq!(store.list_blocks(&active).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn changeset_missing_page_is_rejected_before_any_mutation() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let a = page(&store, "A");
+        store
+            .create_block(
+                &a,
+                None,
+                None,
+                BlockKind::Paragraph,
+                RichText::from_plain("old"),
+            )
+            .unwrap();
+        let payload = ChangesetPayload {
+            changeset_version: CHANGESET_VERSION,
+            pages: vec![
+                PageSnapshot {
+                    page_id: a.clone(),
+                    title: "A2".into(),
+                    blocks: Vec::new(),
+                },
+                PageSnapshot {
+                    page_id: Id::new(),
+                    title: "missing".into(),
+                    blocks: Vec::new(),
+                },
+            ],
+            restore_pages: Vec::new(),
+            trash_pages: Vec::new(),
+        };
+        let raw = serde_json::to_string(&payload).unwrap();
+        assert!(apply_tx_payload(&store, &raw, None).is_err());
+        // 前面的页面也不能被部分应用
+        assert_eq!(store.get_page(&a).unwrap().title, "A");
+        assert_eq!(store.list_blocks(&a).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mid_apply_failure_rolls_back_previous_mutations() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let a = page(&store, "A");
+        let old = store
+            .create_block(
+                &a,
+                None,
+                None,
+                BlockKind::Paragraph,
+                RichText::from_plain("old"),
+            )
+            .unwrap();
+        // 通过前置验证（id 唯一、父块都在快照内），但互为父子形成外键插入失败
+        let mut b1 = old.clone();
+        let mut b2 = old.clone();
+        b1.id = Id::new();
+        b2.id = Id::new();
+        b1.parent_block_id = Some(b2.id.clone());
+        b2.parent_block_id = Some(b1.id.clone());
+        let payload = ChangesetPayload {
+            changeset_version: CHANGESET_VERSION,
+            pages: vec![PageSnapshot {
+                page_id: a.clone(),
+                title: "A2".into(),
+                blocks: vec![b1, b2],
+            }],
+            restore_pages: Vec::new(),
+            trash_pages: Vec::new(),
+        };
+        let raw = serde_json::to_string(&payload).unwrap();
+        assert!(apply_tx_payload(&store, &raw, None).is_err());
+        // 失败前已改写的标题/块必须被补偿回滚
+        let after = store.get_page(&a).unwrap();
+        assert_eq!(after.title, "A");
+        assert_eq!(store.list_blocks(&a).unwrap(), vec![old]);
+    }
+
+    #[test]
+    fn future_or_corrupt_changeset_reports_changeset_error_not_legacy_sequence() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let err = apply_tx_payload(
+            &store,
+            r#"{"changeset_version":99,"pages":[]}"#,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AgentError::Protocol(m) if m.contains("unsupported changeset version")));
+
+        let err = apply_tx_payload(&store, r#"{"pages":[]}"#, None).unwrap_err();
+        assert!(matches!(err, AgentError::Protocol(m) if m.contains("missing changeset_version")));
+
+        let err = apply_tx_payload(&store, r#"{"changeset_version":1}"#, None).unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("expected a sequence"), "{message}");
+    }
+
+    #[test]
+    fn noop_snapshot_restore_does_not_rewrite_blocks() {
+        let store = SqliteStore::open_in_memory("t").unwrap();
+        let a = page(&store, "A");
+        let block = store
+            .create_block(
+                &a,
+                None,
+                None,
+                BlockKind::Paragraph,
+                RichText::from_plain("same"),
+            )
+            .unwrap();
+        let payload = ChangesetPayload {
+            changeset_version: CHANGESET_VERSION,
+            pages: vec![PageSnapshot {
+                page_id: a.clone(),
+                title: "A".into(),
+                blocks: vec![block],
+            }],
+            restore_pages: Vec::new(),
+            trash_pages: Vec::new(),
+        };
+        let raw = serde_json::to_string(&payload).unwrap();
+        let before_ops = store.list_pending_sync_ops(1000).unwrap().len();
+        let affected = apply_tx_payload(&store, &raw, None).unwrap();
+        assert_eq!(affected, vec![a]);
+        let after_ops = store.list_pending_sync_ops(1000).unwrap().len();
+        assert_eq!(before_ops, after_ops);
     }
 }

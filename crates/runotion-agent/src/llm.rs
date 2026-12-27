@@ -32,6 +32,55 @@ pub enum ChatRole {
     Tool,
 }
 
+/// Anthropic 完整思考块（`thinking` / `redacted_thinking`，含签名）。
+///
+/// 开启 extended thinking 后，工具调用续轮必须把上一轮助手消息里的思考块
+/// **原样**回传（含 `signature`），否则 Messages API 返回 HTTP 400。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingBlock {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
+}
+
+impl ThinkingBlock {
+    pub fn thinking(text: impl Into<String>, signature: impl Into<String>) -> Self {
+        Self {
+            kind: "thinking".into(),
+            thinking: text.into(),
+            signature: signature.into(),
+            data: String::new(),
+        }
+    }
+
+    pub fn redacted(data: impl Into<String>) -> Self {
+        Self {
+            kind: "redacted_thinking".into(),
+            thinking: String::new(),
+            signature: String::new(),
+            data: data.into(),
+        }
+    }
+
+    /// 还原为 Anthropic Messages 线格式块
+    pub fn to_wire(&self) -> Value {
+        if self.kind == "redacted_thinking" {
+            serde_json::json!({"type": "redacted_thinking", "data": self.data})
+        } else {
+            serde_json::json!({
+                "type": "thinking",
+                "thinking": self.thinking,
+                "signature": self.signature,
+            })
+        }
+    }
+}
+
 /// 助手消息中的一次完整工具调用
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -52,6 +101,9 @@ pub struct ChatMessage {
     /// 仅 `Tool`：对应的工具调用 ID
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// 仅 `Assistant`：Anthropic 思考块（含签名），工具续轮时需原样回放
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_blocks: Vec<ThinkingBlock>,
 }
 
 impl ChatMessage {
@@ -67,6 +119,7 @@ impl ChatMessage {
             content: text.into(),
             tool_calls,
             tool_call_id: None,
+            thinking_blocks: Vec::new(),
         }
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -75,7 +128,13 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
+            thinking_blocks: Vec::new(),
         }
+    }
+    /// 追加 Anthropic 思考块（链式构造，兼容既有 `assistant()` 调用方）
+    pub fn with_thinking_blocks(mut self, blocks: Vec<ThinkingBlock>) -> Self {
+        self.thinking_blocks = blocks;
+        self
     }
     fn plain(role: ChatRole, text: impl Into<String>) -> Self {
         Self {
@@ -83,6 +142,7 @@ impl ChatMessage {
             content: text.into(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            thinking_blocks: Vec::new(),
         }
     }
 }
@@ -113,6 +173,8 @@ pub enum StreamDelta {
     Text(String),
     /// 推理/思考增量（OpenAI 兼容 `reasoning_content` / Anthropic `thinking_delta`）
     Reasoning(String),
+    /// Anthropic 完整思考块（含签名/redacted 数据），续轮时须原样回放
+    ThinkingBlock(ThinkingBlock),
     /// 新工具调用开始（id 与 name 首帧即给出）
     ToolCallStart {
         index: usize,
