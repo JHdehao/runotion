@@ -10,6 +10,7 @@ use runotion_core::{
 };
 
 pub(super) fn render_calendar_view(
+    s: &AppState,
     db_id: &Id,
     qr: &DatabaseQueryResult,
     year: i32,
@@ -33,6 +34,22 @@ pub(super) fn render_calendar_view(
                 .font(ui_ty::WORKSPACE)
                 .color(t.ink)
                 .grow(1.0),
+        )
+        .child(
+            el().key("cal-today")
+                .h(26.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.surface_subtle)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| st.jump_db_calendar_today())
+                .child(
+                    text(s.locale.t("今天", "Today"))
+                        .font(ui_ty::MICRO)
+                        .color(t.ink),
+                ),
         )
         .child(
             el().key("cal-prev")
@@ -104,7 +121,31 @@ pub(super) fn render_calendar_view(
                     t.divider,
                 );
             if let Some(dn) = day_num {
-                cell = cell.child(text(format!("{dn}")).font(ui_ty::MICRO).color(t.ink_muted));
+                let db_add = db_id.clone();
+                cell = cell.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text(format!("{dn}"))
+                                .font(ui_ty::MICRO)
+                                .color(t.ink_muted)
+                                .grow(1.0),
+                        )
+                        .child(
+                            el().key(format!("cal-add-{year:04}-{month:02}-{dn:02}"))
+                                .size(18.0, 18.0)
+                                .radius(radius::XS)
+                                .center()
+                                .hover(t.hover)
+                                .cursor(Cursor::Pointer)
+                                .help(s.locale.t("在此日新建条目", "New item on this date"))
+                                .on_press(move |st: &mut AppState| {
+                                    st.create_db_row_on_date(&db_add, year, month, dn);
+                                })
+                                .child(text("+").font(ui_ty::MICRO).color(t.ink_muted)),
+                        ),
+                );
                 if let Some(dp) = date_prop {
                     for item in &qr.rows {
                         let date_txt = item

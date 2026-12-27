@@ -307,6 +307,9 @@ impl<'a> ExportCtx<'a> {
                     };
                     out.push_str(&format!("```mermaid\n{src}\n```\n\n"));
                 }
+                BlockKind::TableOfContents => {
+                    out.push_str(&format!("{indent}<!-- Table of Contents -->\n\n"));
+                }
                 BlockKind::SubPage { target_page_id } => {
                     let title = self
                         .page_by_id
@@ -477,7 +480,7 @@ fn format_database_markdown(props: &[DbProperty], rows: &[DbRow]) -> String {
     md
 }
 
-fn format_database_csv(props: &[DbProperty], rows: &[DbRow]) -> String {
+pub fn format_database_csv(props: &[DbProperty], rows: &[DbRow]) -> String {
     if props.is_empty() {
         return String::new();
     }

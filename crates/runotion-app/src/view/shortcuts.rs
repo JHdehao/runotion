@@ -198,6 +198,10 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
             st.block_menu_id = None;
             return true;
         }
+        if st.toc_open {
+            st.toc_open = false;
+            return true;
+        }
         if st.style_popover_open {
             st.style_popover_open = false;
             return true;

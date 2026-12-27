@@ -3,6 +3,7 @@
 use super::image::render_image_block;
 use super::rich_blocks::{
     render_file_block, render_math_block, render_mermaid_block, render_simple_table_block,
+    render_toc_block,
 };
 use crate::state::AppState;
 use crate::state::drag_reorder::BlockDragPayload;
@@ -500,6 +501,8 @@ fn render_block_body(
 
         BlockKind::Mermaid { .. } => render_mermaid_block(s, block, typo, t),
 
+        BlockKind::TableOfContents => render_toc_block(s, block, t),
+
         _ => block_text_input(
             s,
             &block.id,
@@ -602,6 +605,7 @@ fn block_text_input_inner(
     };
     let bid_edit = block_id.clone();
     let bid_submit = block_id.clone();
+    let bid_paste = block_id.clone();
     let ph = if s.focused_block_id.as_ref() == Some(block_id) {
         placeholder
     } else {
@@ -617,6 +621,16 @@ fn block_text_input_inner(
         .py(2.0)
         .on_edit_opt(move |st: &mut AppState| st.block_edits.get_mut(&bid_edit))
         .on_submit(move |st: &mut AppState, _tx| st.split_block_on_enter(&bid_submit));
+
+    if preview_inline_md {
+        input = input.on_input_paste(move |st: &mut AppState, content: &rune::ClipboardContent, _tx| {
+            if !content.files().is_empty() && content.text().trim().is_empty() {
+                st.handle_dropped_files_on_page(content.files());
+                return true;
+            }
+            st.paste_markdown_into_block(&bid_paste, content.text())
+        });
+    }
 
     // 未聚焦时以行内富文本样式呈现并隐去 ** / * / ` 定界符，点击聚焦即恢复原文编辑
     if preview_inline_md && !edit.focused && !edit.text.is_empty() {

@@ -559,6 +559,9 @@ impl AppState {
                 ed.set_single_line(false);
                 self.block_edits.insert(block_id.clone(), ed);
             }
+            "toc" => {
+                self.turn_block_into(&block_id, BlockKind::TableOfContents, true);
+            }
             "inline_db" => {
                 self.slash_menu = None;
                 let parent = self.active_page_id.clone();
@@ -587,6 +590,83 @@ impl AppState {
             }
             _ => self.slash_menu = None,
         }
+    }
+
+    /// 粘贴多行 Markdown 时自动拆分为对应块序列（单行或无结构文本返回 `false` 交由原生粘贴处理）
+    pub fn paste_markdown_into_block(&mut self, block_id: &Id, pasted: &str) -> bool {
+        let normalized = pasted.replace("\r\n", "\n");
+        if !normalized.contains('\n') {
+            return false;
+        }
+        let parsed = runotion_core::import::parse_markdown_to_blocks(&normalized);
+        if parsed.len() < 2 {
+            let has_rich_single = parsed.first().is_some_and(|(k, _)| {
+                !matches!(k, BlockKind::Paragraph)
+            });
+            if !has_rich_single {
+                return false;
+            }
+        }
+        let Some(page_id) = self.active_page_id.clone() else {
+            return false;
+        };
+        self.flush_edits_to_store();
+        let before = self.active_blocks.clone();
+        let current_empty = self
+            .active_blocks
+            .iter()
+            .find(|b| &b.id == block_id)
+            .is_some_and(|b| b.content.is_empty() && matches!(b.kind, BlockKind::Paragraph));
+
+        let mut iter = parsed.into_iter();
+        let mut anchor = block_id.clone();
+        let mut count = 0usize;
+
+        if current_empty
+            && let Some((first_kind, first_text)) = iter.next()
+            && let Some(cur) = self.active_blocks.iter().find(|b| &b.id == block_id).cloned()
+        {
+            let mut updated = cur;
+            updated.kind = first_kind;
+            updated.content = RichText::from_plain(first_text);
+            updated.updated_at = now_ms();
+            if self.store.upsert_block(&updated).is_ok() {
+                count += 1;
+            }
+        }
+
+        for (kind, txt) in iter {
+            if let Ok(new_b) = self.store.create_block(
+                &page_id,
+                None,
+                Some(&anchor),
+                kind,
+                RichText::from_plain(txt),
+            ) {
+                anchor = new_b.id;
+                count += 1;
+            }
+        }
+
+        if count == 0 {
+            return false;
+        }
+        self.load_page_view(&page_id);
+        self.focused_block_id = Some(anchor.clone());
+        if let Some(ed) = self.block_edits.get_mut(&anchor) {
+            ed.focused = true;
+        }
+        self.push_blocks_tx(
+            "粘贴 Markdown 拆块",
+            &before,
+            &self.active_blocks,
+            TxSource::User,
+        );
+        self.status_toast = Some(match self.locale {
+            crate::i18n::Locale::ZhCn => format!("已粘贴并自动拆分为 {count} 个块"),
+            crate::i18n::Locale::EnUs => format!("Pasted & split into {count} blocks"),
+        });
+        true
     }
 
     /// 同步某简易表格块的单元格编辑缓冲

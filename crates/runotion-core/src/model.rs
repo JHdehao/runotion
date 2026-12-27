@@ -208,6 +208,7 @@ pub enum BlockKind {
     Column {
         ratio: f32,
     },
+    TableOfContents,
 }
 
 impl BlockKind {
@@ -232,6 +233,7 @@ impl BlockKind {
             Self::InlineDatabase { .. } => "inline_database",
             Self::ColumnList => "column_list",
             Self::Column { .. } => "column",
+            Self::TableOfContents => "table_of_contents",
         }
     }
 
@@ -245,6 +247,7 @@ impl BlockKind {
                 | Self::InlineDatabase { .. }
                 | Self::ColumnList
                 | Self::Column { .. }
+                | Self::TableOfContents
         )
     }
 }

@@ -15,10 +15,12 @@ pub(super) fn render_board_view(
     t: &NotionTheme,
     m: &LayoutMetrics,
 ) -> El {
-    let status_prop = qr
-        .properties
-        .iter()
-        .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select));
+    let group_prop = s.active_board_group_property();
+    let status_prop = group_prop.as_ref().or_else(|| {
+        qr.properties
+            .iter()
+            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+    });
 
     let mut lanes = row().key("db-board-view").w_full().gap(12.0);
     for (g_idx, grp) in qr.groups.iter().enumerate() {

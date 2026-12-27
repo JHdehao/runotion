@@ -1,14 +1,14 @@
 //! Notion 经典浮层子模块：搜索/回收站/模板、页面样式与上下文菜单、AI/导入同步、系统设置中心
 
 mod ai_sync;
+mod page_menu;
 mod page_style;
 mod search_trash;
 mod settings;
 
 pub use ai_sync::{ai_model_picker_overlay, ai_settings_overlay, import_sync_overlay};
-pub use page_style::{
-    page_context_menu_overlay, page_peek_overlay, page_style_mobile_sheet, page_style_popover,
-};
+pub use page_menu::{page_context_menu_overlay, page_peek_overlay};
+pub use page_style::{page_style_mobile_sheet, page_style_popover};
 pub use search_trash::{history_overlay, search_palette_overlay, templates_overlay, trash_overlay};
 pub use settings::{settings_hub_overlay, sidebar_customize_overlay};
 

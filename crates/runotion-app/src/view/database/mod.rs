@@ -83,7 +83,7 @@ pub fn full_page_database_view(
             DbViewType::Table => render_table_view(s, &page.id, qr, s.locale, t, m, false),
             DbViewType::Board => render_board_view(s, &page.id, qr, t, m),
             DbViewType::Calendar => {
-                render_calendar_view(&page.id, qr, s.db_cal_year, s.db_cal_month, t, m)
+                render_calendar_view(s, &page.id, qr, s.db_cal_year, s.db_cal_month, t, m)
             }
             DbViewType::List => render_list_view(&page.id, qr, t),
             DbViewType::Gallery => render_gallery_view(&page.id, qr, t, m),
@@ -313,6 +313,50 @@ fn db_view_toolbar(s: &AppState, db_id: &Id, t: &NotionTheme, m: &LayoutMetrics)
                         .on_edit(|st: &mut AppState| &mut st.db_search)
                         .on_submit(|st: &mut AppState, _tx| st.reload_active_database()),
                 ),
+        );
+    }
+
+    let active_vt = s
+        .active_db_view()
+        .map(|v| v.view_type)
+        .unwrap_or(DbViewType::Table);
+    if active_vt == DbViewType::Board
+        && let Some(gp) = s.active_board_group_property()
+    {
+        let grp_label = match s.locale {
+            Locale::ZhCn => format!("分组: {}", gp.name),
+            Locale::EnUs => format!("Group: {}", gp.name),
+        };
+        actions = actions.child(
+            el().key("db-group-by-btn")
+                .h(26.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .center()
+                .fill(t.surface_subtle)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .help(s.locale.t("切换看板分组属性列", "Switch board group property"))
+                .on_press(|st: &mut AppState| st.cycle_db_board_group_property())
+                .child(text(grp_label).font(ui_ty::MICRO).color(t.ink_secondary)),
+        );
+    }
+    if !m.is_mobile() {
+        actions = actions.child(
+            el().key("db-export-csv-btn")
+                .h(26.0)
+                .px(8.0)
+                .radius(radius::SM)
+                .center()
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .help(s.locale.t("导出当前数据库为 CSV", "Export database to CSV"))
+                .on_press(|st: &mut AppState| {
+                    if let Err(e) = st.export_active_database_csv(None) {
+                        st.status_toast = Some(e);
+                    }
+                })
+                .child(text(s.locale.t("导出 CSV", "CSV")).font(ui_ty::MICRO).color(t.ink_secondary)),
         );
     }
 

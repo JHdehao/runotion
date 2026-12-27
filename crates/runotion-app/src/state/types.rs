@@ -372,6 +372,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         category: "进阶块",
     },
     SlashCommand {
+        id: "toc",
+        icon: "☰",
+        title: "目录大纲 TOC",
+        desc: "自动汇总当前页 H1–H3 标题并点击跳转",
+        category: "进阶块",
+    },
+    SlashCommand {
         id: "inline_db",
         icon: "⊞",
         title: "内嵌数据库",

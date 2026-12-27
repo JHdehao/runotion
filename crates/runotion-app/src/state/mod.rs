@@ -111,6 +111,7 @@ pub struct AppState {
     pub slash_menu: Option<SlashMenuState>,
     pub block_menu_id: Option<Id>,
     pub style_popover_open: bool,
+    pub toc_open: bool,
     pub trash_open: bool,
     pub history_open: bool,
     pub recent_tx_records: Vec<(runotion_core::TxRecord, bool)>,
@@ -341,6 +342,7 @@ impl AppState {
             slash_menu: None,
             block_menu_id: None,
             style_popover_open: false,
+            toc_open: false,
             trash_open: false,
             history_open: false,
             recent_tx_records: Vec::new(),
@@ -919,6 +921,17 @@ impl AppState {
             }
             Err(e) => self.status_toast = Some(format!("撤销失败：{e}")),
         }
+    }
+
+    /// 聚焦到当前页指定标题块（供目录大纲 TOC 与页内目录块一键跳转）
+    pub fn focus_heading_block(&mut self, block_id: &Id) {
+        self.flush_edits_to_store();
+        self.toc_open = false;
+        for (id, ed) in &mut self.block_edits {
+            ed.focused = id == block_id;
+        }
+        self.title_edit.focused = false;
+        self.focused_block_id = Some(block_id.clone());
     }
 
     /// 打开可视化版本历史回溯面板（读取最近 30 条 `tx_journal` 事务快照）

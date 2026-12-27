@@ -319,13 +319,74 @@ impl AppState {
         }
     }
 
+    /// 当前看板视图生效的分组属性（优先 `group_by_property_id`，否则回退首个 Status/Select）
+    pub fn active_board_group_property(&self) -> Option<DbProperty> {
+        let qr = self.db_query.as_ref()?;
+        let configured = self
+            .active_db_view()
+            .and_then(|v| v.config.group_by_property_id.as_ref());
+        if let Some(gid) = configured
+            && let Some(p) = qr.properties.iter().find(|p| &p.id == gid)
+        {
+            return Some(p.clone());
+        }
+        qr.properties
+            .iter()
+            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+            .cloned()
+    }
+
+    /// 看板视图循环切换分组属性（在所有 Status / Select 列间轮换并持久化到当前视图）
+    pub fn cycle_db_board_group_property(&mut self) {
+        let Some(db_id) = self.active_page_id.clone() else {
+            return;
+        };
+        let props = self.store.list_db_properties(&db_id).unwrap_or_default();
+        let groupables: Vec<&DbProperty> = props
+            .iter()
+            .filter(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+            .collect();
+        if groupables.is_empty() {
+            return;
+        }
+        let Some(mut view) = self.active_db_view().cloned() else {
+            return;
+        };
+        let cur_idx = view
+            .config
+            .group_by_property_id
+            .as_ref()
+            .and_then(|gid| groupables.iter().position(|p| &p.id == gid))
+            .unwrap_or(0);
+        let next_prop = groupables[(cur_idx + 1) % groupables.len()];
+        view.config.group_by_property_id = Some(next_prop.id.clone());
+        view.updated_at = now_ms();
+        if let Ok(saved) = self.store.upsert_db_view(&view)
+            && let Some(slot) = self.db_views.iter_mut().find(|v| v.id == saved.id)
+        {
+            *slot = saved;
+        }
+        self.reload_active_database();
+        self.status_toast = Some(match self.locale {
+            Locale::ZhCn => format!("看板已按「{}」分组", next_prop.name),
+            Locale::EnUs => format!("Board grouped by \"{}\"", next_prop.name),
+        });
+    }
+
     pub fn move_db_card_to_group(&mut self, db_id: &Id, row_id: &Id, group_key: &str) -> bool {
         self.dragging_db_card_id = None;
         self.db_board_hover_lane = None;
         let props = self.store.list_db_properties(db_id).unwrap_or_default();
-        let Some(sp) = props
-            .iter()
-            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+        let configured_gid = self
+            .active_db_view()
+            .and_then(|v| v.config.group_by_property_id.as_ref());
+        let Some(sp) = configured_gid
+            .and_then(|gid| props.iter().find(|p| &p.id == gid))
+            .or_else(|| {
+                props
+                    .iter()
+                    .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+            })
         else {
             return false;
         };
@@ -412,13 +473,120 @@ impl AppState {
         self.db_cal_month = (total.rem_euclid(12) + 1) as u32;
     }
 
+    /// 日历视图一键跳回今天所在年月（按 UTC+8 换算公历日期）
+    pub fn jump_db_calendar_today(&mut self) {
+        let (y, m, _) = ymd_from_unix_ms(now_ms() + 8 * 3_600_000);
+        self.db_cal_year = y;
+        self.db_cal_month = m;
+    }
+
+    /// 在日历指定日期格子直接新建条目并自动写入 Date 属性（若尚无 Date 列则自动补建）
+    pub fn create_db_row_on_date(&mut self, db_id: &Id, year: i32, month: u32, day: u32) {
+        let props = self.store.list_db_properties(db_id).unwrap_or_default();
+        let date_prop_id = if let Some(dp) = props.iter().find(|p| p.prop_type == PropertyType::Date)
+        {
+            Some(dp.id.clone())
+        } else {
+            let pos = props
+                .last()
+                .map(|p| position::after(&p.position))
+                .unwrap_or_else(position::first);
+            self.store
+                .upsert_db_property(&DbProperty {
+                    id: Id::new(),
+                    database_id: db_id.clone(),
+                    name: self.locale.t("日期", "Date").to_string(),
+                    prop_type: PropertyType::Date,
+                    config: PropertyConfig::default(),
+                    ai_autofill: None,
+                    position: pos,
+                    updated_at: now_ms(),
+                    hlc: String::new(),
+                })
+                .ok()
+                .map(|p| p.id)
+        };
+        let iso = format!("{year:04}-{month:02}-{day:02}");
+        let mut init_vals = Vec::new();
+        if let Some(dpid) = date_prop_id {
+            init_vals.push((
+                dpid,
+                PropertyValue::Date {
+                    start: iso.clone(),
+                    end: None,
+                },
+            ));
+        }
+        let default_title = match self.locale {
+            Locale::ZhCn => format!("日程 {iso}"),
+            Locale::EnUs => format!("Event {iso}"),
+        };
+        if let Ok(row) = self.store.create_db_row(db_id, default_title, &init_vals) {
+            if self.active_page_id.as_ref() == Some(db_id) {
+                self.reload_active_database();
+            }
+            self.open_row_peek(db_id, &row.page.id);
+        }
+    }
+
+    /// 将当前打开的数据库导出为标准 RFC 4180 `.csv` 文件
+    pub fn export_active_database_csv(
+        &mut self,
+        dir: Option<&std::path::Path>,
+    ) -> Result<std::path::PathBuf, String> {
+        let Some(db_id) = self.active_page_id.clone() else {
+            return Err(self
+                .locale
+                .t("当前未打开数据库", "No active database")
+                .to_string());
+        };
+        let page = self
+            .active_page()
+            .cloned()
+            .ok_or_else(|| "database page not found".to_string())?;
+        let props = self
+            .store
+            .list_db_properties(&db_id)
+            .map_err(|e| e.to_string())?;
+        let rows = self
+            .store
+            .list_db_rows(&db_id)
+            .map_err(|e| e.to_string())?;
+        let csv = runotion_core::export::format_database_csv(&props, &rows);
+        let stem = runotion_core::export::sanitize_filename(if page.title.trim().is_empty() {
+            "database"
+        } else {
+            page.title.as_str()
+        });
+        let target_dir = match dir {
+            Some(d) => d.to_path_buf(),
+            None => crate::resolve_standard_data_dir().join("exports"),
+        };
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        let out_path = target_dir.join(format!("{stem}.csv"));
+        std::fs::write(&out_path, csv).map_err(|e| e.to_string())?;
+        let toast = match self.locale {
+            Locale::ZhCn => format!("已导出数据库 CSV：{}", out_path.display()),
+            Locale::EnUs => format!("Exported database CSV: {}", out_path.display()),
+        };
+        self.status_toast = Some(toast);
+        Ok(out_path)
+    }
+
     pub fn create_db_row_in_group(&mut self, db_id: &Id, group_value: Option<&str>) {
         let props = self.store.list_db_properties(db_id).unwrap_or_default();
+        let configured_gid = self
+            .active_db_view()
+            .and_then(|v| v.config.group_by_property_id.as_ref());
         let mut init_vals = Vec::new();
         if let Some(gv) = group_value
-            && let Some(gp) = props
-                .iter()
-                .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+            && let Some(gp) = configured_gid
+                .and_then(|gid| props.iter().find(|p| &p.id == gid))
+                .or_else(|| {
+                    props
+                        .iter()
+                        .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
+                })
         {
             let val = if gp.prop_type == PropertyType::Status {
                 PropertyValue::Status {
@@ -764,4 +932,20 @@ impl AppState {
 
     // ==================== Phase 4：模板库、导入与多端同步 ====================
 
+}
+
+/// Howard Hinnant 纯整数公历换算（Unix 毫秒 → `(year, month, day)`，零外部日期依赖）
+fn ymd_from_unix_ms(ms: i64) -> (i32, u32, u32) {
+    let days = ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u32, d as u32)
 }

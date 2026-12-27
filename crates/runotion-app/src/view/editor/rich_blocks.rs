@@ -438,3 +438,86 @@ pub(super) fn render_mermaid_block(
                 }),
         )
 }
+
+/// 渲染 `BlockKind::TableOfContents`：自动扫描当前页 H1–H3 标题生成可点击跳转目录卡片
+pub(super) fn render_toc_block(s: &AppState, block: &Block, t: &NotionTheme) -> El {
+    let headings: Vec<(Id, u8, String)> = s
+        .active_blocks
+        .iter()
+        .filter_map(|b| match b.kind {
+            BlockKind::Heading { level } => {
+                let title = b.content.plain_text();
+                let clean = title.trim();
+                let label = if clean.is_empty() {
+                    s.locale.t("无标题章节", "Untitled heading").to_string()
+                } else {
+                    clean.to_string()
+                };
+                Some((b.id.clone(), level.clamp(1, 3), label))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut card = col()
+        .key(format!("toc-blk-{}", block.id))
+        .w_full()
+        .my(6.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(4.0)
+        .radius(radius::MD)
+        .fill(t.surface_subtle)
+        .border(1.0, t.border)
+        .child(
+            row()
+                .w_full()
+                .pb(4.0)
+                .gap(6.0)
+                .center_y()
+                .child(text("☰").font(ui_ty::CAPTION).color(t.ink_muted))
+                .child(
+                    text(s.locale.t("页面目录", "Table of Contents"))
+                        .font(ui_ty::MICRO)
+                        .color(t.ink_muted),
+                ),
+        );
+
+    if headings.is_empty() {
+        card = card.child(
+            text(s.locale.t(
+                "当前页面暂无标题（输入 # / ## / ### 添加标题后自动生成目录）",
+                "No headings yet (add # / ## / ### headings to populate TOC)",
+            ))
+            .font(ui_ty::MICRO)
+            .color(t.ink_muted),
+        );
+    } else {
+        for (hid, level, label) in headings {
+            let indent = (level.saturating_sub(1) as f32) * 14.0;
+            let target_id = hid.clone();
+            card = card.child(
+                el().key(format!("toc-item-{}-{}", block.id, hid))
+                    .w_full()
+                    .pl(6.0 + indent)
+                    .pr(6.0)
+                    .py(4.0)
+                    .radius(radius::XS)
+                    .hover(t.hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| st.focus_heading_block(&target_id))
+                    .child(
+                        text(label)
+                            .font(if level == 1 {
+                                ui_ty::SIDEBAR_ACTIVE
+                            } else {
+                                ui_ty::CAPTION
+                            })
+                            .color(t.blue)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+    card
+}

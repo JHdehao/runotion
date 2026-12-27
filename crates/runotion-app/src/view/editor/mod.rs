@@ -323,6 +323,14 @@ pub fn page_workspace_view(
         .child(topbar)
         .child(scroll_area);
 
+    // 右上角浮动目录大纲卡片（长文档一键定位 H1–H3 标题块）
+    if s.toc_open && !m.is_mobile() {
+        root = root.child(
+            el().absolute((m.width - 278.0).max(16.0), 48.0)
+                .child(page_toc_popover(s, t)),
+        );
+    }
+
     // 移动端软键盘上方块工具条：仅在软键盘弹起或正文/标题聚焦编辑态显现，阅读态彻底隐藏避免双层底栏割裂
     let mobile_editing = m.keyboard_inset > 0.0
         || s.title_edit.focused
@@ -575,6 +583,29 @@ fn top_breadcrumb_bar(s: &AppState, page: &Page, t: &NotionTheme, m: &LayoutMetr
     } else {
         sz::DESK_ACTION
     };
+    if !m.is_mobile() && page.kind == PageKind::Page {
+        right = right.child(
+            el().key("top-toc-btn")
+                .size(top_btn_sz, top_btn_sz)
+                .radius(radius::SM)
+                .center()
+                .fill(if s.toc_open {
+                    t.active
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .help(s.locale.t("页面目录大纲", "Page Outline (TOC)"))
+                .on_press(|st: &mut AppState| {
+                    st.toc_open = !st.toc_open;
+                    if st.toc_open {
+                        st.style_popover_open = false;
+                    }
+                })
+                .child(text("☰").font(ui_ty::BTN).color(t.ink_secondary)),
+        );
+    }
     right = right.child(
         el().key("top-fav")
             .size(top_btn_sz, top_btn_sz)
@@ -654,6 +685,108 @@ fn top_breadcrumb_bar(s: &AppState, page: &Page, t: &NotionTheme, m: &LayoutMetr
         .child(right)
 }
 
+
+fn page_toc_popover(s: &AppState, t: &NotionTheme) -> El {
+    let headings: Vec<(runotion_core::Id, u8, String)> = s
+        .active_blocks
+        .iter()
+        .filter_map(|b| match b.kind {
+            BlockKind::Heading { level } => {
+                let raw = b.content.plain_text();
+                let trimmed = raw.trim();
+                let label = if trimmed.is_empty() {
+                    s.locale.t("无标题章节", "Untitled heading").to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                Some((b.id.clone(), level.clamp(1, 3), label))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut list = col()
+        .w_full()
+        .max_h(320.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if headings.is_empty() {
+        list = list.child(
+            el().w_full().py(14.0).px(6.0).child(
+                text(s.locale.t(
+                    "暂无标题（使用 # / ## / ### 创建目录）",
+                    "No headings yet (use # / ## / ###)",
+                ))
+                .font(ui_ty::MICRO)
+                .color(t.ink_muted)
+                .wrap(),
+            ),
+        );
+    } else {
+        for (hid, level, label) in headings {
+            let indent = (level.saturating_sub(1) as f32) * 12.0;
+            let target_id = hid.clone();
+            list = list.child(
+                el().key(format!("toc-pop-{hid}"))
+                    .w_full()
+                    .pl(6.0 + indent)
+                    .pr(6.0)
+                    .py(5.0)
+                    .radius(radius::XS)
+                    .hover(t.hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |st: &mut AppState| st.focus_heading_block(&target_id))
+                    .child(
+                        text(label)
+                            .font(if level == 1 {
+                                ui_ty::SIDEBAR_ACTIVE
+                            } else {
+                                ui_ty::CAPTION
+                            })
+                            .color(if level == 1 { t.ink } else { t.ink_secondary })
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .key("page-toc-popover")
+        .w(256.0)
+        .px(10.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.border_strong)
+        .box_shadow(t.popover_shadow())
+        .child(
+            row()
+                .w_full()
+                .pb(4.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+                .child(
+                    text(s.locale.t("页面目录大纲", "Page Outline"))
+                        .font(ui_ty::MICRO)
+                        .color(t.ink_muted)
+                        .grow(1.0),
+                )
+                .child(
+                    el().key("toc-pop-close")
+                        .size(20.0, 20.0)
+                        .radius(radius::XS)
+                        .center()
+                        .hover(t.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|st: &mut AppState| st.toc_open = false)
+                        .child(ic(&icons::CLOSE, sz::DESK_CHEVRON, t.ink_muted)),
+                ),
+        )
+        .child(list)
+}
 
 fn small_ghost_action(
     key: &'static str,
