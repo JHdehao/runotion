@@ -132,9 +132,11 @@ impl SyncServer {
         let handle = std::thread::Builder::new()
             .name("runotion-syncd".into())
             .spawn(move || {
+                let mut error_backoff = Duration::from_millis(10);
                 while !stop_flag.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            error_backoff = Duration::from_millis(10);
                             let permit = {
                                 let mut active = active_conns
                                     .lock()
@@ -181,7 +183,18 @@ impl SyncServer {
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(12));
                         }
-                        Err(_) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            continue;
+                        }
+                        Err(e) => {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // 瞬时 accept 错误（如 ECONNABORTED/EMFILE/ENOMEM）不应永久杀死中继线程
+                            eprintln!("runotion-syncd accept 失败: {e}");
+                            std::thread::sleep(error_backoff);
+                            error_backoff = (error_backoff * 2).min(Duration::from_millis(500));
+                        }
                     }
                 }
             })?;

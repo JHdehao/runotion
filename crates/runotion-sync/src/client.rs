@@ -311,9 +311,8 @@ pub fn sync_media_dir(
     }
 
     // 2) 下载远端存在但本地缺失的媒体文件
-    let mut wanted_remote: HashSet<String> = remote_set;
-    wanted_remote.extend(referenced);
-    for name in wanted_remote {
+    // 仅遍历远端清单：本地残缺引用若远端不存在无法下载，强行 GET 会因 404 阻断整轮同步
+    for name in remote_set {
         let local_path = local_media_dir.join(&name);
         if local_path.is_file() {
             continue;
