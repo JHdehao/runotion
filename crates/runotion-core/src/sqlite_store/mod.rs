@@ -331,6 +331,44 @@ impl SqliteStore {
             .map_err(|_| CoreError::Conflict("connection lock poisoned".to_string()))
     }
 
+    /// 列出最近的事务历史记录（最新在前，返回 `(TxRecord, undone)`），供可视化历史回溯面板使用
+    pub fn list_recent_tx(&self, limit: usize) -> CoreResult<Vec<(TxRecord, bool)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_json, summary, undo_payload_json, redo_payload_json, created_at, undone \
+             FROM tx_journal ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 100) as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)? != 0,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, src_json, summary, undo_json, redo_json, created_at, undone) in rows {
+            let source: TxSource = serde_json::from_str(&src_json).unwrap_or(TxSource::User);
+            out.push((
+                TxRecord {
+                    id: Id::from_raw(id),
+                    source,
+                    summary,
+                    undo_payload_json: undo_json,
+                    redo_payload_json: redo_json,
+                    created_at,
+                },
+                undone,
+            ));
+        }
+        Ok(out)
+    }
+
     fn pop_tx(&self, undone_from: i64) -> CoreResult<Option<TxRecord>> {
         let conn = self.lock_conn()?;
         let select_sql = if undone_from == 1 {

@@ -202,6 +202,10 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
             st.style_popover_open = false;
             return true;
         }
+        if st.history_open {
+            st.history_open = false;
+            return true;
+        }
         if st.trash_open {
             st.trash_open = false;
             return true;
@@ -224,6 +228,7 @@ pub(super) fn handle_global_key(st: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) 
         || st.page_peek.is_some()
         || st.import_sync_open
         || st.templates_open
+        || st.history_open
         || st.row_peek.is_some();
     if st.nav_view == NavView::Page
         && !modal_or_ai_focused

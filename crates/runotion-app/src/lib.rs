@@ -1355,4 +1355,55 @@ mod tests {
         rt.update(|s, _| s.delete_active_db_view());
         assert_eq!(rt.state.db_views.len(), orig_views);
     }
+
+    #[test]
+    fn single_page_markdown_export_and_history_rollback_panel() {
+        use runotion_core::{BlockKind, Id};
+
+        let mut st = AppState::new_in_memory();
+        st.create_new_page(None);
+        st.title_edit = rune::TextEdit::new("第6批单页导出");
+        let b0 = st.active_blocks[0].id.clone();
+        if let Some(ed) = st.block_edits.get_mut(&b0) {
+            *ed = rune::TextEdit::new("初始正文");
+        }
+        st.flush_edits_to_store();
+
+        // 1) 单页 Markdown 渲染与导出 .md 文件
+        let md = st.active_page_markdown().unwrap();
+        assert!(md.contains("# 第6批单页导出"));
+        assert!(md.contains("初始正文"));
+
+        let tmp_dir = std::env::temp_dir().join(format!("runotion-single-md-{}", Id::new()));
+        let exported = st.export_active_page_markdown(Some(&tmp_dir)).unwrap();
+        assert!(exported.is_file());
+        let saved = std::fs::read_to_string(&exported).unwrap();
+        assert!(saved.contains("初始正文"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 2) 产生一条可追溯的事务记录，打开可视化版本历史面板并验证 `•••` 浮层按钮
+        let n0 = st.active_blocks.len();
+        st.insert_block_after(Some(&b0), BlockKind::Todo { checked: false }, "待回滚项");
+        assert_eq!(st.active_blocks.len(), n0 + 1);
+
+        st.style_popover_open = true;
+        let mut rt = Runtime::new(st, view::root_view, (1280.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("opt-copy-page-md").is_some());
+        assert!(rt.find("opt-export-page-md").is_some());
+        assert!(rt.find("opt-open-history").is_some());
+
+        // 点击打开历史版本回滚面板
+        rt.click("opt-open-history");
+        rt.frame(0.0);
+        assert!(rt.state.history_open);
+        assert!(rt.find("history-modal").is_some());
+        let latest_tx_id = rt.state.recent_tx_records[0].0.id.clone();
+        assert!(rt.find(&format!("hist-restore-{latest_tx_id}")).is_some());
+
+        // 点击一键回滚至此变更前
+        rt.click(&format!("hist-restore-{latest_tx_id}"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.active_blocks.len(), n0);
+    }
 }

@@ -5,7 +5,7 @@ use crate::theme::{NotionTheme, radius, ui_ty};
 use crate::view::icons::{self, ic, sz};
 use crate::viewport::LayoutMetrics;
 use rune::{Cursor, El, ScrollSpec, col, el, row, text, text_input};
-use runotion_core::BUILTIN_TEMPLATES;
+use runotion_core::{BUILTIN_TEMPLATES, TxSource};
 
 /// `⌘K` 全局搜索与快捷跳转浮层（桌面：居中悬浮指令面板；手机：Notion iOS 全屏搜索页）
 pub fn search_palette_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) -> El {
@@ -494,6 +494,157 @@ pub fn templates_overlay(s: &AppState, t: &NotionTheme) -> El {
         .child(
             el().w_full()
                 .max_w(540.0)
+                .on_press(|_: &mut AppState| {})
+                .child(modal),
+        )
+}
+
+/// 可视化历史版本回滚面板（基于 SQLite `tx_journal` 事务日志，支持一键回溯用户与 AI 变更）
+pub fn history_overlay(s: &AppState, t: &NotionTheme) -> El {
+    let mut rows = col()
+        .key("hist-list")
+        .w_full()
+        .max_h(380.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    if s.recent_tx_records.is_empty() {
+        rows = rows.child(
+            el().w_full().py(32.0).center().child(
+                text(s.locale.t(
+                    "暂无历史变更记录（编辑块或由 AI 修改页面后将自动记录快照）",
+                    "No history entries yet (edits and AI changes are snapshotted automatically)",
+                ))
+                .font(ui_ty::CAPTION)
+                .color(t.ink_muted)
+                .wrap(),
+            ),
+        );
+    } else {
+        for (rec, undone) in &s.recent_tx_records {
+            let tx_id = rec.id.clone();
+            let is_ai = matches!(rec.source, TxSource::AiAgent { .. });
+            let badge_label = match &rec.source {
+                TxSource::AiAgent { .. } => "AI",
+                TxSource::Sync { .. } => s.locale.t("同步", "Sync"),
+                TxSource::User => s.locale.t("编辑", "Edit"),
+            };
+            let status_suffix = if *undone {
+                s.locale.t(" · 已撤销", " · Undone")
+            } else {
+                ""
+            };
+            let summary = if rec.summary.trim().is_empty() {
+                s.locale.t("未命名变更", "Untitled change").to_string()
+            } else {
+                format!("{}{}", rec.summary, status_suffix)
+            };
+
+            rows = rows.child(
+                row()
+                    .key(format!("hist-row-{}", rec.id))
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(radius::MD)
+                    .fill(t.surface_subtle)
+                    .border(1.0, t.border)
+                    .hover(t.hover)
+                    .child(
+                        el().px(6.0)
+                            .py(2.0)
+                            .radius(radius::XS)
+                            .fill(if is_ai { t.ai_soft } else { t.blue_soft })
+                            .child(
+                                text(badge_label)
+                                    .font(ui_ty::MICRO)
+                                    .color(if is_ai { t.ai_accent } else { t.blue }),
+                            ),
+                    )
+                    .child(
+                        text(summary)
+                            .font(ui_ty::SIDEBAR_ITEM)
+                            .color(if *undone { t.ink_muted } else { t.ink })
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(
+                        el().key(format!("hist-restore-{}", rec.id))
+                            .px(9.0)
+                            .py(4.0)
+                            .radius(radius::SM)
+                            .fill(t.surface)
+                            .border(1.0, t.border_strong)
+                            .hover(t.active)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |st: &mut AppState| {
+                                st.restore_tx_record(&tx_id);
+                            })
+                            .child(
+                                text(s.locale.t("回滚至此变更前", "Restore Before"))
+                                    .font(ui_ty::MICRO)
+                                    .color(t.ink),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    let modal = col()
+        .key("history-modal")
+        .w_full()
+        .max_w(520.0)
+        .radius(radius::XL)
+        .fill(t.surface)
+        .border(1.0, t.border_strong)
+        .box_shadow(t.popover_shadow())
+        .child(
+            row()
+                .w_full()
+                .h(44.0)
+                .px(16.0)
+                .gap(8.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+                .child(text("↺").font(ui_ty::WORKSPACE).color(t.blue))
+                .child(
+                    text(s.locale.t("版本历史与回滚", "Version History & Rollback"))
+                        .font(ui_ty::WORKSPACE)
+                        .color(t.ink)
+                        .grow(1.0),
+                )
+                .child(
+                    el().key("hist-close")
+                        .size(24.0, 24.0)
+                        .radius(radius::SM)
+                        .center()
+                        .hover(t.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|st: &mut AppState| st.history_open = false)
+                        .child(ic(&icons::CLOSE, sz::DESK_ITEM, t.ink_muted)),
+                ),
+        )
+        .child(rows);
+
+    col()
+        .key("hist-backdrop")
+        .w_full()
+        .h_full()
+        .pt(76.0)
+        .px(16.0)
+        .center_y()
+        .fill(t.backdrop)
+        .on_press(|st: &mut AppState| st.history_open = false)
+        .child(
+            el().w_full()
+                .max_w(520.0)
                 .on_press(|_: &mut AppState| {})
                 .child(modal),
         )

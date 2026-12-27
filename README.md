@@ -48,16 +48,16 @@ https://github.com/user-attachments/assets/277a5590-5dc3-4993-8fd9-7f13624c27c3
 - **Pure Rust & GPU-Rendered**: No Electron, no browser runtime, no OpenSSL dependency (`ureq` + `rustls`), `unsafe_code = "forbid"`, and strict zero-`unwrap` clippy lints across all non-test code.
 - **Notion-Grade Workspace UI**:
   - Multi-tab workspace bar with history back/forward and resizable panes.
-  - Block editor with `/` slash menu, inline Markdown shortcuts (`#`, `-`, `[]`, `>`, ```` ``` ````), hover block handles, typography styles (Default / Serif / Mono, Small Text, Full Width), and page covers/icons.
+  - Full block editor with `/` slash menu, inline Markdown shortcuts (`#`, `-`, `[]`, `>`, ```` ``` ````), inline rich-text toolbar & shortcuts (`⌘B`/`⌘I`/`⌘E`/`⌘⇧S`), `[[` wikilinks & page backlinks, drag-to-reorder blocks & sidebar page tree, image & file attachment blocks, SimpleTable / Math / Mermaid / 2-column layouts, custom cover images, single-page & full-workspace Markdown export, and a visual **Version History & Rollback** panel.
   - Ephemeral blank draft auto-cleanup: accidentally clicking "New Page" without typing won't clutter your tabs or sidebar.
   - Unified 24×24 vector SVG iconography across desktop and mobile, Paper Light & Deep Charcoal Dark themes, plus English & Simplified Chinese UI.
-- **Structured Databases**: 17 property types and 5 views (Table, Board, Gallery, List, Calendar), Side/Center/Bottom-Sheet Peek, and AI Autofill.
+- **Structured Databases**: 17 property types and 5 views (Table, Board, Gallery, List, Calendar), multi-view creation/deletion, drag-and-drop Kanban cards, persistent filtering & arbitrary column sorting, Side/Center/Bottom-Sheet Peek, and AI Autofill.
 - **Native Streaming AI Agent (BYOK & Local LLMs)**:
-  - Works with any OpenAI-compatible endpoint (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**, **OpenAI**, **DeepSeek**) and **Anthropic Claude** (`Messages` API).
-  - Three modes: Floating Window, Embedded Right Sidebar, and Full-Screen AI Home with persistent threads and reasoning effort control.
+  - Works with any OpenAI-compatible endpoint (**Ollama**, **LM Studio**, **vLLM**, **llama.cpp**, **OpenAI**, **DeepSeek**) and **Anthropic Claude** (`Messages` API), with API keys secured in the OS keychain (macOS Keychain / Linux Secret Service / Windows DPAPI).
+  - Three modes: Floating Window, Embedded Right Sidebar, and Full-Screen AI Home with persistent threads, one-click insert/copy actions on AI replies, and reasoning effort control.
   - FTS5 + hybrid retrieval with inline citations, Inline AI diff preview, and **agentic page editing wrapped in a single `⌘Z` / `Ctrl+Z` undoable transaction**.
-- **Built-in Local MCP Server**: Exposes `http://127.0.0.1:8789/mcp` (JSON-RPC 2.0) so external AI coding agents (Claude Code, Cursor, etc.) can search, read, create, and update your local Runotion workspace.
-- **Self-Hosted Multi-Device Sync**: Lightweight `runotion-syncd` daemon with HLC conflict resolution over LAN or Tailscale.
+- **Built-in Local MCP Server**: Exposes 12 JSON-RPC 2.0 tools on `http://127.0.0.1:8789/mcp` (search, read, create, update, database queries/row upserts, backlinks, and Markdown export) so external AI coding agents (Claude Code, Cursor, etc.) can work directly with your local Runotion workspace.
+- **Self-Hosted Multi-Device Sync**: Lightweight `runotion-syncd` daemon with HLC conflict resolution and incremental media asset sync over LAN or Tailscale.
 - **All 5 Native Platforms**: Prebuilt binaries for **macOS, Linux, Windows, iOS, and Android** from one Rust codebase — featuring a responsive three-pane desktop shell and a native mobile **Floating Dual-Island Glass Dock** with Paper Light & Deep Charcoal Dark skins (including mobile databases & codebase docs).
 
 ## Workspace Architecture
@@ -150,8 +150,9 @@ bash scripts/gate.sh
 
 - [x] Prebuilt native binaries for macOS, Linux, Windows, iOS, and Android via GitHub Releases (`v0.1.1`)
 - [x] System keychain integration for API keys (macOS Keychain, Linux Secret Service, Windows DPAPI)
-- [x] Image block insertion & drag-to-reorder blocks
-- [x] Full workspace Markdown folder export (with assets & database CSVs)
+- [x] Image & file attachment blocks, custom cover images, 2-column / table / Math / Mermaid blocks, and drag-to-reorder blocks, pages & Kanban cards
+- [x] `[[` wikilinks & backlinks, inline formatting shortcuts, visual Version History rollback, and media sync (`runotion-syncd`)
+- [x] Single-page & full workspace Markdown export (with assets & database CSVs) and 12 local MCP tools
 - [ ] Native iOS document picker & App Store release
 
 ## Disclaimer

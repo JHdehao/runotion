@@ -112,6 +112,8 @@ pub struct AppState {
     pub block_menu_id: Option<Id>,
     pub style_popover_open: bool,
     pub trash_open: bool,
+    pub history_open: bool,
+    pub recent_tx_records: Vec<(runotion_core::TxRecord, bool)>,
     pub palette_open: bool,
     pub palette_query: TextEdit,
     pub palette_hits: Vec<SearchHit>,
@@ -340,6 +342,8 @@ impl AppState {
             block_menu_id: None,
             style_popover_open: false,
             trash_open: false,
+            history_open: false,
+            recent_tx_records: Vec::new(),
             palette_open: false,
             palette_query: TextEdit::new(""),
             palette_hits: Vec::new(),
@@ -914,6 +918,52 @@ impl AppState {
                 self.status_toast = Some(toast.to_string());
             }
             Err(e) => self.status_toast = Some(format!("撤销失败：{e}")),
+        }
+    }
+
+    /// 打开可视化版本历史回溯面板（读取最近 30 条 `tx_journal` 事务快照）
+    pub fn open_history_panel(&mut self) {
+        self.flush_edits_to_store();
+        self.style_popover_open = false;
+        self.recent_tx_records = self.store.list_recent_tx(30).unwrap_or_default();
+        self.history_open = true;
+    }
+
+    /// 一键回滚到某条历史事务变更之前的状态，并刷新视图与历史列表
+    pub fn restore_tx_record(&mut self, tx_id: &Id) -> bool {
+        self.flush_edits_to_store();
+        let target = self
+            .recent_tx_records
+            .iter()
+            .find(|(rec, _)| &rec.id == tx_id)
+            .map(|(rec, _)| rec.clone());
+        let Some(rec) = target else {
+            return false;
+        };
+        let fallback = self.active_page_id.clone();
+        match runotion_agent::apply_tx_payload(
+            self.store.as_ref(),
+            &rec.undo_payload_json,
+            fallback.as_ref(),
+        ) {
+            Ok(_) => {
+                self.refresh_from_store();
+                self.recent_tx_records = self.store.list_recent_tx(30).unwrap_or_default();
+                let toast = match self.locale {
+                    Locale::ZhCn => format!("已回滚至变更前：{}", rec.summary),
+                    Locale::EnUs => format!("Restored state before: {}", rec.summary),
+                };
+                self.status_toast = Some(toast);
+                true
+            }
+            Err(e) => {
+                let toast = match self.locale {
+                    Locale::ZhCn => format!("历史回滚失败：{e}"),
+                    Locale::EnUs => format!("History restore failed: {e}"),
+                };
+                self.status_toast = Some(toast);
+                false
+            }
         }
     }
 

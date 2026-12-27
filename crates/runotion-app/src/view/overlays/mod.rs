@@ -9,7 +9,7 @@ pub use ai_sync::{ai_model_picker_overlay, ai_settings_overlay, import_sync_over
 pub use page_style::{
     page_context_menu_overlay, page_peek_overlay, page_style_mobile_sheet, page_style_popover,
 };
-pub use search_trash::{search_palette_overlay, templates_overlay, trash_overlay};
+pub use search_trash::{history_overlay, search_palette_overlay, templates_overlay, trash_overlay};
 pub use settings::{settings_hub_overlay, sidebar_customize_overlay};
 
 use crate::i18n::Locale;

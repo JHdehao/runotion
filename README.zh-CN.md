@@ -48,16 +48,16 @@ https://github.com/user-attachments/assets/277a5590-5dc3-4993-8fd9-7f13624c27c3
 - **纯 Rust + GPU 渲染**：零 Electron、零浏览器内核、零 OpenSSL 依赖（`ureq` + `rustls`），全仓 `unsafe_code = "forbid"`，非测试代码严格禁止 `unwrap`/`expect`/`panic`。
 - **克制冷静的 Notion 质感**：
   - 直角平贴多标签页栏（支持历史前进/后退）与极细悬停拖拽分隔线；
-  - 完整块编辑器：`/` 斜杠命令菜单、行首 Markdown 瞬转、悬停 `+`/`⋮⋮` 块操作句柄、单页字体（默认/衬线/等宽）与小号字/全宽切换；
+  - 完整块编辑器：`/` 斜杠命令菜单、行首 Markdown 瞬转、行内富文本快捷键（`⌘B`/`⌘I`/`⌘E`/`⌘⇧S`）与浮动工具条、`[[` 双向链接与反向链接、块与侧边栏页面树拖拽重排、图片与文件附件块、简易表格 / 公式 / Mermaid / 双栏分列、自定义图片封面、单页与全库 Markdown 导出，以及可视化**版本历史回滚**面板；
   - 空白新建页自动回收：误点「新建页面」但未输入任何内容即离开时，自动清理空标签页与空页面，不占空间；
   - 全端统一 24×24 线性矢量 SVG 图标、纸白/深炭双主题与中英双语界面。
-- **结构化多视图数据库**：支持 17 种属性类型与 5 种视图（表格 / 看板 / 画廊 / 列表 / 日历）、侧边/居中/底部抽屉预览及 AI 智能填充。
+- **结构化多视图数据库**：支持 17 种属性类型与 5 种视图（表格 / 看板 / 画廊 / 列表 / 日历）、自定义视图增删、看板卡片跨列拖拽、筛选与任意列排序持久化、侧边/居中/底部抽屉预览及 AI 智能填充。
 - **AI 原生工作流（本地模型 + BYOK）**：
-  - 兼容任意 OpenAI 协议接口（**Ollama** / **LM Studio** / **vLLM** / **llama.cpp** / **OpenAI** / **DeepSeek**）及 **Anthropic Claude**；
-  - 浮窗 / 嵌入式右侧栏 / 全屏 AI 主页三态自由切换，支持多会话历史与思考强度档位调节；
+  - 兼容任意 OpenAI 协议接口（**Ollama** / **LM Studio** / **vLLM** / **llama.cpp** / **OpenAI** / **DeepSeek**）及 **Anthropic Claude**，API Key 自动存入系统钥匙串（macOS Keychain / Linux Secret Service / Windows DPAPI）；
+  - 浮窗 / 嵌入式右侧栏 / 全屏 AI 主页三态自由切换，支持多会话历史、回复一键插入/复制与思考强度档位调节；
   - 全库检索溯源（Citations）、内联 AI Diff 预览，以及支持 **`⌘Z` / `Ctrl+Z` 单步原子撤销**的 Agentic 自主改写。
-- **内置本地 MCP 端口**：默认监听 `http://127.0.0.1:8789/mcp`（JSON-RPC 2.0），可直接接入 Claude Code、Cursor 等外部 Agent 读写你的本地知识库。
-- **自托管多端增量同步**：附带轻量同步服务端 `runotion-syncd`，支持局域网或 Tailscale 下基于 HLC 的多端冲突收敛。
+- **内置本地 MCP 端口**：默认监听 `http://127.0.0.1:8789/mcp`（JSON-RPC 2.0，提供 12 个工具：检索、读写页面、数据库查询/写入行、反向链接与 Markdown 导出），可直接接入 Claude Code、Cursor 等外部 Agent 读写你的本地知识库。
+- **自托管多端增量同步**：附带轻量同步服务端 `runotion-syncd`，支持局域网或 Tailscale 下基于 HLC 的多端冲突收敛与图片/附件增量同步。
 - **全 5 大平台原生构建**：同一份纯 Rust 代码直出 **macOS / Linux / Windows / iOS / Android** 原生包；移动端配备现代**悬浮玻璃双岛导航（Floating Glass Dock）**与纸白/夜间深炭双皮肤（支持手机端数据库与代码块文档渲染）。
 
 ## 仓库架构

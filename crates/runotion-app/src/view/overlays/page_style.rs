@@ -272,6 +272,82 @@ pub fn page_style_popover(s: &AppState, t: &NotionTheme) -> El {
         .child(el().w_full().h(1.0).fill(t.divider))
         .child(
             row()
+                .key("opt-copy-page-md")
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(radius::SM)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
+                    st.style_popover_open = false;
+                    match st.active_page_markdown() {
+                        Ok(md) => {
+                            tx.copy(md);
+                            st.status_toast = Some(
+                                st.locale
+                                    .t("已复制当前页 Markdown", "Copied page Markdown")
+                                    .to_string(),
+                            );
+                        }
+                        Err(e) => st.status_toast = Some(e),
+                    }
+                })
+                .child(text("⧉").font(ui_ty::CAPTION).color(t.ink_secondary))
+                .child(
+                    text(s.locale.t("复制为 Markdown", "Copy as Markdown"))
+                        .font(ui_ty::BTN)
+                        .color(t.ink),
+                ),
+        )
+        .child(
+            row()
+                .key("opt-export-page-md")
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(radius::SM)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| {
+                    st.style_popover_open = false;
+                    if let Err(e) = st.export_active_page_markdown(None) {
+                        st.status_toast = Some(e);
+                    }
+                })
+                .child(text("↓").font(ui_ty::CAPTION).color(t.ink_secondary))
+                .child(
+                    text(s.locale.t("导出单页 .md", "Export Page (.md)"))
+                        .font(ui_ty::BTN)
+                        .color(t.ink),
+                ),
+        )
+        .child(
+            row()
+                .key("opt-open-history")
+                .w_full()
+                .h(30.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(radius::SM)
+                .hover(t.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|st: &mut AppState| st.open_history_panel())
+                .child(text("↺").font(ui_ty::CAPTION).color(t.ink_secondary))
+                .child(
+                    text(s.locale.t("版本历史回滚", "Version History"))
+                        .font(ui_ty::BTN)
+                        .color(t.ink),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(t.divider))
+        .child(
+            row()
                 .key("opt-trash-page")
                 .w_full()
                 .h(30.0)

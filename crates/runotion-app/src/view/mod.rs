@@ -126,6 +126,16 @@ pub fn root_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
+    // 可视化版本历史回滚浮层
+    if s.history_open {
+        base = base.child(
+            el().w_full()
+                .h_full()
+                .absolute(0.0, 0.0)
+                .child(overlays::history_overlay(s, &t)),
+        );
+    }
+
     // AI 模型与代理设置浮层
     if s.ai_settings_open {
         base = base.child(
