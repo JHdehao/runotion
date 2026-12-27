@@ -5,11 +5,14 @@ use crate::protocol::{
     SyncSummary,
 };
 use crate::server::is_safe_media_filename;
-use runotion_core::{BlockKind, CoreError, Store, SyncOp, now_ms};
+use runotion_core::{BlockKind, CoreError, Id, Store, SyncOp, now_ms};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
+
+/// 单文件媒体下载上限（与服务端 `MAX_SYNC_PAYLOAD_BYTES` 保持一致并略留余量）
+const MAX_MEDIA_DOWNLOAD_BYTES: u64 = 24 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -95,8 +98,16 @@ pub fn sync_once_with_media(
         ..Default::default()
     };
 
-    // 1. Push 本地所有 pending ops（分批 200 条）
+    // 1. Push 本地所有 pending ops（分批 200 条，有界轮次防死循环）
+    const MAX_PUSH_ROUNDS: usize = 512;
+    let mut push_rounds = 0usize;
     loop {
+        if push_rounds >= MAX_PUSH_ROUNDS {
+            return Err(SyncError::Protocol(
+                "push did not converge after maximum rounds".into(),
+            ));
+        }
+        push_rounds += 1;
         let pending = store.list_pending_sync_ops(200)?;
         if pending.is_empty() {
             break;
@@ -111,14 +122,28 @@ pub fn sync_once_with_media(
         let push_resp: PushResponse = serde_json::from_str(&resp_text)
             .map_err(|e| SyncError::Protocol(format!("push response: {e}")))?;
 
-        let ids: Vec<_> = if push_resp.accepted_ids.is_empty() {
-            pending.iter().map(|op| op.id.clone()).collect()
-        } else {
-            push_resp.accepted_ids
-        };
+        // 非空批次的 accepted_ids 为空属于协议异常，绝不能据此把全部本地 op 标为已同步
+        if push_resp.accepted_ids.is_empty() {
+            return Err(SyncError::Protocol(
+                "push response accepted_ids is empty for non-empty batch".into(),
+            ));
+        }
+        let pending_ids: HashSet<&Id> = pending.iter().map(|op| &op.id).collect();
+        let ids: Vec<Id> = push_resp
+            .accepted_ids
+            .into_iter()
+            .filter(|id| pending_ids.contains(id))
+            .collect();
+        if ids.is_empty() {
+            return Err(SyncError::Protocol(
+                "push response accepted_ids did not match any pending op".into(),
+            ));
+        }
+        let accepted = ids.len();
         store.mark_sync_ops_synced(&ids)?;
-        summary.pushed += ids.len();
-        if pending.len() < 200 {
+        summary.pushed += accepted;
+        // 未整批接收时停止本轮推送，剩余 op 留待下次同步，避免对同一批无限重试
+        if pending.len() < 200 || accepted < pending.len() {
             break;
         }
     }
@@ -277,9 +302,12 @@ pub fn sync_media_dir(
         if st == 401 || st == 403 {
             return Err(SyncError::Unauthorized);
         }
-        if (200..300).contains(&st) {
-            uploaded += 1;
+        if !(200..300).contains(&st) {
+            return Err(SyncError::Http(format!(
+                "media upload failed for {name}: HTTP {st}"
+            )));
         }
+        uploaded += 1;
     }
 
     // 2) 下载远端存在但本地缺失的媒体文件
@@ -301,12 +329,26 @@ pub fn sync_media_dir(
         if st == 401 || st == 403 {
             return Err(SyncError::Unauthorized);
         }
-        if (200..300).contains(&st)
-            && let Ok(bytes) = resp.body_mut().read_to_vec()
-            && std::fs::write(&local_path, &bytes).is_ok()
-        {
-            downloaded += 1;
+        if !(200..300).contains(&st) {
+            return Err(SyncError::Http(format!(
+                "media download failed for {name}: HTTP {st}"
+            )));
         }
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_MEDIA_DOWNLOAD_BYTES)
+            .read_to_vec()
+            .map_err(|e| SyncError::Http(format!("read media {name}: {e}")))?;
+        // 先写入同目录临时文件再原子 rename，避免中断/磁盘满留下截断文件被当作已完成
+        let tmp_path = local_media_dir.join(format!(".{name}.{}.tmp", Id::new()));
+        std::fs::write(&tmp_path, &bytes)
+            .map_err(|e| SyncError::Http(format!("write media {name}: {e}")))?;
+        if let Err(e) = std::fs::rename(&tmp_path, &local_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(SyncError::Http(format!("persist media {name}: {e}")));
+        }
+        downloaded += 1;
     }
 
     Ok((uploaded, downloaded))

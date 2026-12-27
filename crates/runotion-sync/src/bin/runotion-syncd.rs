@@ -18,12 +18,24 @@ fn main() {
         std::env::var("RUNOTION_SYNCD_BIND").unwrap_or_else(|_| "0.0.0.0:8788".to_string());
     let db_path = std::env::var("RUNOTION_SYNCD_DB")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let dir = PathBuf::from("data");
-            let _ = std::fs::create_dir_all(&dir);
-            dir.join("syncd.db")
-        });
-    let token = std::env::var("RUNOTION_SYNCD_TOKEN").unwrap_or_default();
+        .unwrap_or_else(|_| PathBuf::from("data/syncd.db"));
+    let token = std::env::var("RUNOTION_SYNCD_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if let Err(msg) = runotion_sync::server::validate_bind_token(&bind_addr, &token) {
+        eprintln!("{msg}");
+        std::process::exit(1);
+    }
+
+    // 无论默认路径还是 RUNOTION_SYNCD_DB，都先创建父目录，失败时明确报错退出
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("无法创建数据库目录 {}: {e}", parent.display());
+        std::process::exit(1);
+    }
 
     let store = match SqliteStore::open(&db_path, "runotion-syncd") {
         Ok(s) => Arc::new(s),
@@ -37,7 +49,9 @@ fn main() {
         .parent()
         .map(|p| p.join("media"))
         .unwrap_or_else(|| PathBuf::from("data/media"));
-    let _ = std::fs::create_dir_all(&media_dir);
+    if let Err(e) = std::fs::create_dir_all(&media_dir) {
+        eprintln!("警告：无法创建媒体目录 {}: {e}", media_dir.display());
+    }
 
     let server = match SyncServer::spawn(
         store,
@@ -59,7 +73,12 @@ fn main() {
         server.addr,
         db_path.display()
     );
+    // 监控服务线程：若 accept 循环因致命错误或 panic 退出，守护进程及时失败退出
     loop {
-        std::thread::sleep(Duration::from_secs(3600));
+        std::thread::sleep(Duration::from_millis(500));
+        if !server.is_alive() {
+            eprintln!("runotion-syncd 服务线程已意外退出");
+            std::process::exit(1);
+        }
     }
 }
