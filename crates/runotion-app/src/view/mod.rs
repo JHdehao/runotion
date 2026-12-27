@@ -640,7 +640,7 @@ fn mobile_shell(
             home_active,
             t,
             |st| {
-                st.palette_open = false;
+                st.close_palette();
                 st.navigate_to_view(NavView::Home);
             },
         ))
@@ -651,7 +651,9 @@ fn mobile_shell(
             search_active,
             t,
             |st| {
-                st.open_palette();
+                if !st.palette_open {
+                    st.open_palette_mobile();
+                }
             },
         ))
         .child(mob_tab(
@@ -661,7 +663,7 @@ fn mobile_shell(
             ai_active,
             t,
             |st| {
-                st.palette_open = false;
+                st.close_palette();
                 st.navigate_to_view(NavView::AiHome);
             },
         ));
@@ -678,7 +680,7 @@ fn mobile_shell(
         .cursor(Cursor::Pointer)
         .help(s.locale.t("新建页面", "New Page"))
         .on_press(|st: &mut AppState| {
-            st.palette_open = false;
+            st.close_palette();
             st.create_new_page(None);
         })
         .child(ic(&icons::SQUARE_PEN, 20.0, t.ai_on_accent));

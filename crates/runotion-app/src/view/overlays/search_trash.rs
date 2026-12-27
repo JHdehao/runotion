@@ -55,7 +55,7 @@ pub fn search_palette_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) 
                     .hover(t.hover)
                     .cursor(Cursor::Pointer)
                     .on_press(move |st: &mut AppState| {
-                        st.palette_open = false;
+                        st.close_palette();
                         st.select_page(&pid);
                     })
                     .child(ic(
@@ -97,6 +97,9 @@ pub fn search_palette_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) 
             .pt(m.safe_top + 6.0)
             .pb(m.bottom_clearance())
             .fill(t.canvas)
+            .on_press(|st: &mut AppState| {
+                st.palette_query.focused = false;
+            })
             .child(
                 row()
                     .key("pal-modal")
@@ -135,8 +138,10 @@ pub fn search_palette_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) 
                                     })
                                     .on_submit(|st: &mut AppState, _tx| {
                                         if let Some(hit) = st.palette_hits.get(st.palette_idx).cloned() {
-                                            st.palette_open = false;
+                                            st.close_palette();
                                             st.select_page(&hit.page_id);
+                                        } else {
+                                            st.palette_query.focused = false;
                                         }
                                     }),
                             ),
@@ -147,7 +152,7 @@ pub fn search_palette_overlay(s: &AppState, t: &NotionTheme, m: &LayoutMetrics) 
                             .px(8.0)
                             .center()
                             .cursor(Cursor::Pointer)
-                            .on_press(|st: &mut AppState| st.palette_open = false)
+                            .on_press(|st: &mut AppState| st.close_palette())
                             .child(
                                 text(s.locale.t("取消", "Cancel"))
                                     .font(ui_ty::SIDEBAR_ITEM)

@@ -524,12 +524,26 @@ impl AppState {
     }
 
     pub fn open_palette(&mut self) {
+        self.open_palette_with_focus(true);
+    }
+
+    /// 移动端打开全屏搜索页：默认不抢焦点，避免进入搜索页或收起键盘时循环拉起输入法
+    pub fn open_palette_mobile(&mut self) {
+        self.open_palette_with_focus(false);
+    }
+
+    fn open_palette_with_focus(&mut self, auto_focus: bool) {
         self.mobile_drawer_open = false;
         self.palette_open = true;
         self.palette_query = TextEdit::new("");
-        self.palette_query.focused = true;
+        self.palette_query.focused = auto_focus;
         self.palette_idx = 0;
         self.refresh_palette_search();
+    }
+
+    pub fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query.focused = false;
     }
 
     pub fn cycle_active_font(&mut self, font: FontFamily) {
