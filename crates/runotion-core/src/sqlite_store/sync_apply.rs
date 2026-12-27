@@ -1,13 +1,129 @@
 //! 远端 HLC 增量同步操作幂等应用（Pages / Blocks / DbProperties / DbViews / RowValues）
+//!
+//! 容错语义：
+//! - `Applied`：已应用并记入 `sync_ops`（synced = 1）
+//! - `Skipped`：HLC 过期/重复/未知类型，记入 `sync_ops` 后跳过
+//! - `Deferred`：依赖（父页面 / 父块 / 数据库 / 属性 / 行）尚未到达，暂存到
+//!   `deferred_sync_ops` 且不写 `sync_ops`，待依赖补齐后自动重试
+//! - 解析失败或外键/环等毒丸操作：回滚局部改动并记入 `sync_ops`（synced = 1），
+//!   避免单条坏操作永久阻塞整个同步游标
 
-use super::fts_search::{delete_page_fts, rebuild_page_fts, refresh_block_fts};
-use super::{insert_block_row, page_trashed};
+use super::fts_search::{
+    delete_block_fts_by_block, delete_page_fts, rebuild_page_fts, refresh_block_fts,
+};
+use super::{descendant_block_ids, insert_block_row, page_trashed};
 use crate::database::{DbProperty, DbView};
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
+use crate::id::Id;
 use crate::model::{Block, Page, SyncOp, SyncOpKind};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
+pub(super) enum ApplyOutcome {
+    Applied,
+    Skipped,
+    Deferred,
+}
+
+fn page_exists(conn: &Connection, page_id: &str) -> CoreResult<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM pages WHERE id = ?1",
+            params![page_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn block_exists(conn: &Connection, block_id: &str) -> CoreResult<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM blocks WHERE id = ?1",
+            params![block_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn db_property_exists(conn: &Connection, property_id: &str) -> CoreResult<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM db_properties WHERE id = ?1",
+            params![property_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+/// 检查把 `block_id` 挂到 `parent_id` 之下是否会造成父子环（含自引用）
+fn block_parent_would_cycle(
+    conn: &Connection,
+    block_id: &str,
+    parent_id: &str,
+) -> CoreResult<bool> {
+    if block_id == parent_id {
+        return Ok(true);
+    }
+    let mut cursor = Some(parent_id.to_string());
+    let mut hops = 0usize;
+    while let Some(pid) = cursor {
+        if pid == block_id {
+            return Ok(true);
+        }
+        hops += 1;
+        if hops > 1024 {
+            return Ok(true);
+        }
+        let next: Option<Option<String>> = conn
+            .query_row(
+                "SELECT parent_block_id FROM blocks WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        cursor = next.flatten();
+    }
+    Ok(false)
+}
+
+/// 检查把 `page_id` 挂到 `parent_id` 之下是否会造成页面父子环（含自引用）
+fn page_parent_would_cycle(
+    conn: &Connection,
+    page_id: &str,
+    parent_id: &str,
+) -> CoreResult<bool> {
+    if page_id == parent_id {
+        return Ok(true);
+    }
+    let mut cursor = Some(parent_id.to_string());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut hops = 0usize;
+    while let Some(pid) = cursor {
+        if pid == page_id {
+            return Ok(true);
+        }
+        if !seen.insert(pid.clone()) {
+            return Ok(true);
+        }
+        hops += 1;
+        if hops > 1024 {
+            return Ok(true);
+        }
+        let next: Option<Option<String>> = conn
+            .query_row(
+                "SELECT parent_id FROM pages WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        cursor = next.flatten();
+    }
+    Ok(false)
+}
+
+pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<ApplyOutcome> {
     let existing_hlc: Option<String> = conn
         .query_row(
             "SELECT hlc FROM pages WHERE id = ?1",
@@ -16,7 +132,7 @@ pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<bo
         )
         .optional()?;
     if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
+        return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
         SyncOpKind::Delete => {
@@ -25,7 +141,7 @@ pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<bo
                 "DELETE FROM pages WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let page: Page = serde_json::from_str(&op.payload_json)?;
@@ -34,17 +150,20 @@ pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<bo
                 None => None,
             };
             let style_json = serde_json::to_string(&page.style)?;
-            // 若父页面尚未同步到本机，暂置 NULL 防止外键阻断，待后续同步补齐
+            // 父页面尚未到达（或远端父链成环/过深）时暂缓，待依赖补齐后重试，
+            // 避免把父 id 永久写成 NULL 且再也无法回填。
             let parent_id = match &page.parent_id {
                 Some(pid) => {
-                    let exists: Option<i64> = conn
-                        .query_row(
-                            "SELECT 1 FROM pages WHERE id = ?1",
-                            params![pid.as_str()],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    exists.map(|_| pid.as_str())
+                    if !page_exists(conn, pid.as_str())? {
+                        return Ok(ApplyOutcome::Deferred);
+                    }
+                    if page_parent_would_cycle(conn, page.id.as_str(), pid.as_str())? {
+                        return Err(CoreError::InvalidInput(format!(
+                            "page {} parent {} would create a cycle",
+                            page.id, pid
+                        )));
+                    }
+                    Some(pid.as_str())
                 }
                 None => None,
             };
@@ -53,7 +172,7 @@ pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<bo
                  position, is_favorite, trashed_at, created_at, updated_at, hlc) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
                  ON CONFLICT(id) DO UPDATE SET \
-                 parent_id = COALESCE(excluded.parent_id, pages.parent_id), \
+                 parent_id = excluded.parent_id, \
                  kind = excluded.kind, title = excluded.title, icon = excluded.icon, \
                  cover_json = excluded.cover_json, style_json = excluded.style_json, \
                  position = excluded.position, is_favorite = excluded.is_favorite, \
@@ -75,12 +194,12 @@ pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<bo
                 ],
             )?;
             rebuild_page_fts(conn, &page)?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
     }
 }
 
-pub(super) fn apply_remote_block(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
+pub(super) fn apply_remote_block(conn: &Connection, op: &SyncOp) -> CoreResult<ApplyOutcome> {
     let existing_hlc: Option<String> = conn
         .query_row(
             "SELECT hlc FROM blocks WHERE id = ?1",
@@ -89,41 +208,49 @@ pub(super) fn apply_remote_block(conn: &Connection, op: &SyncOp) -> CoreResult<b
         )
         .optional()?;
     if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
+        return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
         SyncOpKind::Delete => {
-            conn.execute(
-                "DELETE FROM search_fts WHERE block_id = ?1",
-                params![op.entity_id.as_str()],
-            )?;
+            // 级联删除会带走全部子孙块，必须同步清理它们的 FTS 映射，避免幽灵搜索命中
+            delete_block_fts_by_block(conn, &op.entity_id)?;
+            let ids = descendant_block_ids(conn, &op.entity_id)?;
+            for bid in &ids {
+                delete_block_fts_by_block(conn, bid)?;
+            }
             conn.execute(
                 "DELETE FROM blocks WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let block: Block = serde_json::from_str(&op.payload_json)?;
-            let page_exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM pages WHERE id = ?1",
-                    params![block.page_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if page_exists.is_none() {
-                return Ok(false);
+            if !page_exists(conn, block.page_id.as_str())? {
+                // 所属页面尚未到达：暂缓而非丢弃，避免永久丢失该块
+                return Ok(ApplyOutcome::Deferred);
+            }
+            if let Some(pid) = block.parent_block_id.as_ref() {
+                if !block_exists(conn, pid.as_str())? {
+                    // 父块尚未到达（分页拆分/时钟偏移）：暂缓等待重试
+                    return Ok(ApplyOutcome::Deferred);
+                }
+                if block_parent_would_cycle(conn, block.id.as_str(), pid.as_str())? {
+                    return Err(CoreError::InvalidInput(format!(
+                        "block {} parent {} would create a cycle",
+                        block.id, pid
+                    )));
+                }
             }
             insert_block_row(conn, &block)?;
             let page_active = page_trashed(conn, &block.page_id)? == Some(false);
             refresh_block_fts(conn, &block, page_active)?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
     }
 }
 
-pub(super) fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
+pub(super) fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreResult<ApplyOutcome> {
     let existing_hlc: Option<String> = conn
         .query_row(
             "SELECT hlc FROM db_properties WHERE id = ?1",
@@ -132,7 +259,7 @@ pub(super) fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreRe
         )
         .optional()?;
     if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
+        return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
         SyncOpKind::Delete => {
@@ -140,10 +267,13 @@ pub(super) fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreRe
                 "DELETE FROM db_properties WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let prop: DbProperty = serde_json::from_str(&op.payload_json)?;
+            if !page_exists(conn, prop.database_id.as_str())? {
+                return Ok(ApplyOutcome::Deferred);
+            }
             let cfg = serde_json::to_string(&prop.config)?;
             let ai = prop
                 .ai_autofill
@@ -169,12 +299,12 @@ pub(super) fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreRe
                     prop.hlc
                 ],
             )?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
     }
 }
 
-pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
+pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult<ApplyOutcome> {
     let existing_hlc: Option<String> = conn
         .query_row(
             "SELECT hlc FROM db_views WHERE id = ?1",
@@ -183,7 +313,7 @@ pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult
         )
         .optional()?;
     if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
+        return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
         SyncOpKind::Delete => {
@@ -191,10 +321,13 @@ pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult
                 "DELETE FROM db_views WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let view: DbView = serde_json::from_str(&op.payload_json)?;
+            if !page_exists(conn, view.database_id.as_str())? {
+                return Ok(ApplyOutcome::Deferred);
+            }
             let cfg = serde_json::to_string(&view.config)?;
             conn.execute(
                 "INSERT INTO db_views (id, database_id, name, view_type, config_json, position, updated_at, hlc) \
@@ -213,18 +346,18 @@ pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult
                     view.hlc
                 ],
             )?;
-            Ok(true)
+            Ok(ApplyOutcome::Applied)
         }
     }
 }
 
-pub(super) fn apply_remote_row_value(conn: &Connection, op: &SyncOp) -> CoreResult<bool> {
+pub(super) fn apply_remote_row_value(conn: &Connection, op: &SyncOp) -> CoreResult<ApplyOutcome> {
     let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
     let Some(row_id) = v.get("row_id").and_then(|x| x.as_str()) else {
-        return Ok(false);
+        return Ok(ApplyOutcome::Skipped);
     };
     let Some(prop_id) = v.get("property_id").and_then(|x| x.as_str()) else {
-        return Ok(false);
+        return Ok(ApplyOutcome::Skipped);
     };
     let existing_hlc: Option<String> = conn
         .query_row(
@@ -234,7 +367,11 @@ pub(super) fn apply_remote_row_value(conn: &Connection, op: &SyncOp) -> CoreResu
         )
         .optional()?;
     if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
-        return Ok(false);
+        return Ok(ApplyOutcome::Skipped);
+    }
+    // 行页面或属性尚未到达时先暂缓，避免外键约束失败阻断整批同步
+    if !page_exists(conn, row_id)? || !db_property_exists(conn, prop_id)? {
+        return Ok(ApplyOutcome::Deferred);
     }
     let val_json = serde_json::to_string(v.get("value").unwrap_or(&serde_json::Value::Null))?;
     let updated_at = v
@@ -248,6 +385,177 @@ pub(super) fn apply_remote_row_value(conn: &Connection, op: &SyncOp) -> CoreResu
          value_json = excluded.value_json, updated_at = excluded.updated_at, hlc = excluded.hlc",
         params![row_id, prop_id, val_json, updated_at, op.hlc],
     )?;
-    Ok(true)
+    Ok(ApplyOutcome::Applied)
 }
 
+fn dispatch_apply(conn: &Connection, op: &SyncOp) -> CoreResult<ApplyOutcome> {
+    match op.entity_type.as_str() {
+        "page" => apply_remote_page(conn, op),
+        "block" => apply_remote_block(conn, op),
+        "db_property" => apply_remote_db_property(conn, op),
+        "db_view" => apply_remote_db_view(conn, op),
+        "row_value" => apply_remote_row_value(conn, op),
+        _ => Ok(ApplyOutcome::Skipped),
+    }
+}
+
+pub(super) fn is_remote_op_seen(conn: &Connection, op_id: &Id) -> CoreResult<bool> {
+    let seen: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sync_ops WHERE id = ?1",
+            params![op_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(seen.is_some())
+}
+
+fn record_remote_op(conn: &Connection, op: &SyncOp) -> CoreResult<()> {
+    // 记入 sync_ops 且标为 synced = 1，供中继转发但不触发客户端重复回推
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_ops (id, entity_type, entity_id, op_kind, payload_json, hlc, created_at, synced) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+        params![
+            op.id.as_str(),
+            op.entity_type,
+            op.entity_id.as_str(),
+            op.op_kind.as_str(),
+            op.payload_json,
+            op.hlc,
+            op.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn defer_op(conn: &Connection, op: &SyncOp) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO deferred_sync_ops (id, entity_type, entity_id, op_kind, payload_json, hlc, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(id) DO UPDATE SET \
+         entity_type = excluded.entity_type, entity_id = excluded.entity_id, \
+         op_kind = excluded.op_kind, payload_json = excluded.payload_json, \
+         hlc = excluded.hlc, created_at = excluded.created_at",
+        params![
+            op.id.as_str(),
+            op.entity_type,
+            op.entity_id.as_str(),
+            op.op_kind.as_str(),
+            op.payload_json,
+            op.hlc,
+            op.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn list_deferred_ops(conn: &Connection) -> CoreResult<Vec<SyncOp>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, entity_type, entity_id, op_kind, payload_json, hlc, created_at \
+         FROM deferred_sync_ops ORDER BY hlc ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, entity_type, entity_id, op_kind, payload_json, hlc, created_at) = row?;
+        if let Some(kind) = SyncOpKind::parse(&op_kind) {
+            out.push(SyncOp {
+                id: Id::from_raw(id),
+                entity_type,
+                entity_id: Id::from_raw(entity_id),
+                op_kind: kind,
+                payload_json,
+                hlc,
+                created_at,
+                synced: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 在事务内应用单条远端操作：依赖缺失则暂存，坏操作隔离记录，正常则写 `sync_ops`
+pub(super) fn apply_or_defer_op(tx: &mut Transaction<'_>, op: &SyncOp) -> CoreResult<bool> {
+    let sp = tx.savepoint()?;
+    match dispatch_apply(&sp, op) {
+        Ok(ApplyOutcome::Applied) => {
+            sp.commit()?;
+            record_remote_op(tx, op)?;
+            Ok(true)
+        }
+        Ok(ApplyOutcome::Skipped) => {
+            sp.commit()?;
+            record_remote_op(tx, op)?;
+            Ok(false)
+        }
+        Ok(ApplyOutcome::Deferred) => {
+            drop(sp);
+            defer_op(tx, op)?;
+            Ok(false)
+        }
+        Err(e) => {
+            drop(sp);
+            eprintln!(
+                "runotion-sync: 跳过无法应用的远端操作 {} ({}): {e}",
+                op.id, op.entity_type
+            );
+            record_remote_op(tx, op)?;
+            Ok(false)
+        }
+    }
+}
+
+/// 重试此前因依赖缺失而暂缓的远端操作；依赖刚补齐的操作会在同一事务内落地
+pub(super) fn retry_deferred_ops(tx: &mut Transaction<'_>) -> CoreResult<()> {
+    loop {
+        let deferred = list_deferred_ops(tx)?;
+        if deferred.is_empty() {
+            break;
+        }
+        let mut applied_any = false;
+        for op in deferred {
+            tx.execute(
+                "DELETE FROM deferred_sync_ops WHERE id = ?1",
+                params![op.id.as_str()],
+            )?;
+            let sp = tx.savepoint()?;
+            match dispatch_apply(&sp, &op) {
+                Ok(ApplyOutcome::Applied) => {
+                    sp.commit()?;
+                    record_remote_op(tx, &op)?;
+                    applied_any = true;
+                }
+                Ok(ApplyOutcome::Skipped) => {
+                    sp.commit()?;
+                    record_remote_op(tx, &op)?;
+                }
+                Ok(ApplyOutcome::Deferred) => {
+                    drop(sp);
+                    defer_op(tx, &op)?;
+                }
+                Err(e) => {
+                    drop(sp);
+                    eprintln!(
+                        "runotion-sync: 丢弃无法应用的暂缓操作 {} ({}): {e}",
+                        op.id, op.entity_type
+                    );
+                    record_remote_op(tx, &op)?;
+                }
+            }
+        }
+        if !applied_any {
+            break;
+        }
+    }
+    Ok(())
+}

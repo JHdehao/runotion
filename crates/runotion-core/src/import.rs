@@ -16,6 +16,8 @@ pub struct ImportReport {
     pub databases_created: usize,
     pub blocks_created: usize,
     pub rows_created: usize,
+    /// 超过最大递归深度而被跳过的子目录数量（避免静默丢数据无感知）
+    pub skipped_entries: usize,
     pub root_page_ids: Vec<Id>,
 }
 
@@ -36,6 +38,7 @@ pub fn strip_notion_export_suffix(stem: &str) -> String {
 
 /// 将标准 Markdown 文本解析为 Runotion 块序列（支持标题、待办、列表、引用、围栏代码块、分割线）
 pub fn parse_markdown_to_blocks(md: &str) -> Vec<(BlockKind, String)> {
+    let md = md.strip_prefix('\u{feff}').unwrap_or(md);
     let mut blocks = Vec::new();
     let mut in_code = false;
     let mut code_lang = String::new();
@@ -188,24 +191,17 @@ pub fn import_markdown_text(
         after_id: None,
     })?;
 
-    let mut last: Option<Id> = None;
-    let mut count = 0;
-    for (kind, text) in parsed {
-        let b = store.create_block(
-            &page.id,
-            None,
-            last.as_ref(),
-            kind,
-            RichText::from_plain(text),
-        )?;
-        last = Some(b.id);
-        count += 1;
-    }
+    let payloads: Vec<(BlockKind, RichText)> = parsed
+        .into_iter()
+        .map(|(kind, text)| (kind, RichText::from_plain(text)))
+        .collect();
+    let count = store.create_blocks_append(&page.id, &payloads)?.len();
     Ok((page, count))
 }
 
 /// RFC 4180 CSV 解析（支持引号、双引号转义与字段内逗号）
 pub fn parse_csv_rows(csv: &str) -> Vec<Vec<String>> {
+    let csv = csv.strip_prefix('\u{feff}').unwrap_or(csv);
     let mut rows = Vec::new();
     let mut cur_row = Vec::new();
     let mut cur_cell = String::new();
@@ -371,7 +367,7 @@ pub fn import_csv_database(
             prop_type: pt,
             config: PropertyConfig::default(),
             ai_autofill: None,
-            position: format!("a{col_idx}"),
+            position: format!("a{col_idx:03}"),
             updated_at: now_ms(),
             hlc: String::new(),
         })?;
@@ -395,13 +391,14 @@ pub fn import_csv_database(
             name: name.to_string(),
             view_type: vt,
             config: DbViewConfig::default(),
-            position: format!("a{idx}"),
+            position: format!("a{idx:03}"),
             updated_at: now_ms(),
             hlc: String::new(),
         })?;
     }
 
-    let mut row_count = 0;
+    let mut rows_payload: Vec<(String, Vec<(Id, PropertyValue)>)> =
+        Vec::with_capacity(data_rows.len());
     for r in data_rows {
         let row_title = r
             .first()
@@ -418,9 +415,9 @@ pub fn import_csv_database(
                 }
             }
         }
-        let _ = store.create_db_row(&db.id, row_title, &vals)?;
-        row_count += 1;
+        rows_payload.push((row_title, vals));
     }
+    let row_count = store.create_db_rows(&db.id, &rows_payload)?;
 
     Ok((db, row_count))
 }
@@ -463,16 +460,17 @@ fn import_single_file(
         .unwrap_or("导入文档");
     let raw = std::fs::read_to_string(file)
         .map_err(|e| CoreError::InvalidInput(format!("read {}: {e}", file.display())))?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
 
     match ext.as_str() {
         "md" | "markdown" | "txt" => {
-            let (page, blocks) = import_markdown_text(store, stem, &raw, parent_id)?;
+            let (page, blocks) = import_markdown_text(store, stem, raw, parent_id)?;
             report.pages_created += 1;
             report.blocks_created += blocks;
             report.root_page_ids.push(page.id);
         }
         "csv" => {
-            let (db, rows) = import_csv_database(store, stem, &raw, parent_id)?;
+            let (db, rows) = import_csv_database(store, stem, raw, parent_id)?;
             report.databases_created += 1;
             report.rows_created += rows;
             report.root_page_ids.push(db.id);
@@ -482,6 +480,8 @@ fn import_single_file(
     Ok(())
 }
 
+const MAX_IMPORT_DEPTH: usize = 12;
+
 fn import_dir_recursive(
     store: &dyn Store,
     dir: &Path,
@@ -489,9 +489,6 @@ fn import_dir_recursive(
     report: &mut ImportReport,
     depth: usize,
 ) -> CoreResult<()> {
-    if depth > 12 {
-        return Ok(());
-    }
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| CoreError::InvalidInput(format!("read_dir {}: {e}", dir.display())))?
         .filter_map(Result::ok)
@@ -509,6 +506,10 @@ fn import_dir_recursive(
         if p.is_file() {
             import_single_file(store, &p, parent_id.clone(), report)?;
         } else if p.is_dir() {
+            if depth >= MAX_IMPORT_DEPTH {
+                report.skipped_entries += 1;
+                continue;
+            }
             let folder_name = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -533,7 +534,7 @@ fn import_dir_recursive(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::repo::SqliteStore;
@@ -566,5 +567,64 @@ mod tests {
         assert_eq!(props[1].prop_type, PropertyType::Number);
         assert_eq!(props[2].prop_type, PropertyType::Checkbox);
         assert_eq!(props[3].prop_type, PropertyType::Date);
+    }
+
+    #[test]
+    fn bom_is_stripped_for_markdown_and_csv() {
+        let store = SqliteStore::open_in_memory("imp-bom").unwrap();
+        let (page, _) = import_markdown_text(&store, "", "\u{feff}# 标题\n正文", None).unwrap();
+        assert_eq!(page.title, "标题");
+
+        let (db, _) = import_csv_database(
+            &store,
+            "bom-csv",
+            "\u{feff}名称,数值\nA,1\n",
+            None,
+        )
+        .unwrap();
+        let props = store.list_db_properties(&db.id).unwrap();
+        assert_eq!(props[0].name, "名称");
+        assert_eq!(props[1].prop_type, PropertyType::Number);
+        let _ = db;
+    }
+
+    #[test]
+    fn imported_columns_keep_order_beyond_ten_and_invalid_dates_are_text() {
+        let store = SqliteStore::open_in_memory("imp-cols").unwrap();
+        let headers: Vec<String> = (0..12).map(|i| format!("列{i}")).collect();
+        let values: Vec<String> = (0..12).map(|i| i.to_string()).collect();
+        let csv = format!("{}\n{}\n", headers.join(","), values.join(","));
+        let (db, rows) = import_csv_database(&store, "多列", &csv, None).unwrap();
+        assert_eq!(rows, 1);
+        let props = store.list_db_properties(&db.id).unwrap();
+        assert_eq!(props.len(), 12);
+        let names: Vec<&str> = props.iter().map(|p| p.name.as_str()).collect();
+        let expected: Vec<&str> = headers.iter().map(String::as_str).collect();
+        assert_eq!(names, expected);
+
+        let (bad_date_db, _) = import_csv_database(
+            &store,
+            "坏日期",
+            "名称,日期\nA,2026-02-31\nB,2026-04-31\n",
+            None,
+        )
+        .unwrap();
+        let bad_props = store.list_db_properties(&bad_date_db.id).unwrap();
+        assert_eq!(bad_props[1].prop_type, PropertyType::Text);
+    }
+
+    #[test]
+    fn depth_limit_reports_skipped_entries() {
+        let store = SqliteStore::open_in_memory("imp-depth").unwrap();
+        let root = std::env::temp_dir().join(format!("runotion-imp-depth-{}", Id::new()));
+        let mut cur = root.clone();
+        for i in 0..14 {
+            cur = cur.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("leaf.md"), "# leaf\ncontent").unwrap();
+        let report = import_path(&store, &root, None).unwrap();
+        assert!(report.skipped_entries >= 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

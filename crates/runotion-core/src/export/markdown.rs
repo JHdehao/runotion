@@ -1,62 +1,13 @@
-//! 全工作区 Markdown 文件夹导出：保留页面树层级、复制本地图片资源、数据库同步导出 Markdown 表格与 CSV。
+//! Markdown 渲染、页面树遍历与数据库表格/CSV 导出
 
+use super::{ExportCtx, ExportReport, allocate_unique_stem, sanitize_filename};
 use crate::database::{DbProperty, DbRow, PropertyType};
 use crate::error::{CoreError, CoreResult};
 use crate::id::Id;
 use crate::model::{Block, BlockKind, Page, PageKind};
 use crate::repo::Store;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ExportReport {
-    pub pages_exported: usize,
-    pub databases_exported: usize,
-    pub assets_copied: usize,
-    pub output_dir: PathBuf,
-}
-
-/// 将任意页面标题清洗为跨平台安全文件名（兼容 macOS / Linux / Windows）
-pub fn sanitize_filename(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.trim().chars() {
-        let forbidden = matches!(
-            ch,
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
-        ) || ch.is_control();
-        if forbidden {
-            out.push('_');
-        } else {
-            out.push(ch);
-        }
-    }
-    let trimmed = out.trim().trim_matches('.').trim();
-    if trimmed.is_empty() {
-        return "Untitled".to_string();
-    }
-    let limited: String = trimmed.chars().take(80).collect();
-    let final_clean = limited.trim().trim_matches('.');
-    if final_clean.is_empty() {
-        "Untitled".to_string()
-    } else {
-        final_clean.to_string()
-    }
-}
-
-fn allocate_unique_stem(used: &mut HashSet<String>, base: &str) -> String {
-    let lower = base.to_ascii_lowercase();
-    if used.insert(lower) {
-        return base.to_string();
-    }
-    let mut n = 2usize;
-    loop {
-        let candidate = format!("{base}-{n}");
-        if used.insert(candidate.to_ascii_lowercase()) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
+use std::path::Path;
 
 fn escape_md_cell(raw: &str) -> String {
     raw.replace('|', "\\|")
@@ -72,68 +23,7 @@ fn escape_csv_cell(raw: &str) -> String {
     }
 }
 
-struct ExportCtx<'a> {
-    store: &'a dyn Store,
-    output_root: &'a Path,
-    asset_source_root: Option<&'a Path>,
-    assets_copied: usize,
-    copied_asset_map: HashMap<PathBuf, String>,
-    used_asset_names: HashSet<String>,
-    page_by_id: HashMap<Id, Page>,
-    children_by_parent: HashMap<Option<Id>, Vec<Page>>,
-    index_lines: Vec<String>,
-}
-
-impl<'a> ExportCtx<'a> {
-    fn copy_local_asset(&mut self, src_str: &str) -> Option<String> {
-        let trimmed = src_str.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("data:")
-        {
-            return None;
-        }
-        let raw_path = Path::new(trimmed);
-        let resolved = if raw_path.is_file() {
-            raw_path.to_path_buf()
-        } else {
-            let root = self.asset_source_root?;
-            let joined = root.join(raw_path);
-            if joined.is_file() {
-                joined
-            } else {
-                return None;
-            }
-        };
-
-        if let Some(existing) = self.copied_asset_map.get(&resolved) {
-            return Some(existing.clone());
-        }
-
-        let assets_dir = self.output_root.join("assets");
-        std::fs::create_dir_all(&assets_dir).ok()?;
-        let ext = resolved
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or_else(|| "bin".to_string());
-        let stem = sanitize_filename(
-            resolved
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("image"),
-        );
-        let unique_stem = allocate_unique_stem(&mut self.used_asset_names, &stem);
-        let filename = format!("{unique_stem}.{ext}");
-        let dst = assets_dir.join(&filename);
-        std::fs::copy(&resolved, &dst).ok()?;
-        self.assets_copied += 1;
-        self.copied_asset_map.insert(resolved, filename.clone());
-        Some(filename)
-    }
-
+impl ExportCtx<'_> {
     fn render_database_table(&self, database_id: &Id) -> CoreResult<(String, String)> {
         let props = self.store.list_db_properties(database_id)?;
         let rows = self.store.list_db_rows(database_id)?;
@@ -143,11 +33,7 @@ impl<'a> ExportCtx<'a> {
         ))
     }
 
-    fn render_blocks(
-        &mut self,
-        blocks: &[Block],
-        depth_from_root: usize,
-    ) -> CoreResult<String> {
+    fn render_blocks(&mut self, blocks: &[Block], depth_from_root: usize) -> CoreResult<String> {
         let mut by_parent: HashMap<Option<Id>, Vec<&Block>> = HashMap::new();
         for b in blocks {
             by_parent
@@ -240,7 +126,7 @@ impl<'a> ExportCtx<'a> {
                         "image"
                     };
                     if let Some(raw_url) = url.as_deref().filter(|u| !u.trim().is_empty()) {
-                        if let Some(asset_name) = self.copy_local_asset(raw_url) {
+                        if let Some(asset_name) = self.copy_local_asset(raw_url)? {
                             out.push_str(&format!(
                                 "{indent}![{alt}]({asset_prefix}assets/{asset_name})\n\n"
                             ));
@@ -255,7 +141,7 @@ impl<'a> ExportCtx<'a> {
                     } else {
                         name.trim()
                     };
-                    if let Some(asset_name) = self.copy_local_asset(&text) {
+                    if let Some(asset_name) = self.copy_local_asset(&text)? {
                         out.push_str(&format!(
                             "{indent}- 📎 [{display}]({asset_prefix}assets/{asset_name})\n\n"
                         ));
@@ -317,8 +203,14 @@ impl<'a> ExportCtx<'a> {
                         .map(|p| p.title.as_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or("Subpage");
-                    let stem = sanitize_filename(title);
-                    out.push_str(&format!("{indent}- 📄 [{title}](./{stem}.md)\n"));
+                    if let Some(rel_md) = self.page_rel_paths.get(target_page_id) {
+                        out.push_str(&format!(
+                            "{indent}- 📄 [{title}]({asset_prefix}{rel_md})\n"
+                        ));
+                    } else {
+                        let stem = sanitize_filename(title);
+                        out.push_str(&format!("{indent}- 📄 [{title}](./{stem}.md)\n"));
+                    }
                 }
                 BlockKind::InlineDatabase { database_id } => {
                     if let Ok((md_table, _)) = self.render_database_table(database_id)
@@ -344,6 +236,55 @@ impl<'a> ExportCtx<'a> {
         Ok(())
     }
 
+    /// 预先为全部待导出页面分配唯一文件名与相对路径（记录 id → md 路径，
+    /// 供 SubPage 链接解析并避免覆盖根目录保留的 `INDEX.md` / `assets/`）
+    fn plan_tree(&mut self, parent_id: Option<&Id>, rel_dir: &str, depth: usize) {
+        if depth > 12 {
+            return;
+        }
+        let siblings = self
+            .children_by_parent
+            .get(&parent_id.cloned())
+            .cloned()
+            .unwrap_or_default();
+        let mut used_stems = HashSet::new();
+        if depth == 0 {
+            used_stems.insert("index".to_string());
+            used_stems.insert("assets".to_string());
+        }
+        for page in siblings {
+            if page.kind == PageKind::Row {
+                continue;
+            }
+            let title = if page.title.trim().is_empty() {
+                "Untitled"
+            } else {
+                page.title.trim()
+            };
+            let base_stem = sanitize_filename(title);
+            let stem = allocate_unique_stem(&mut used_stems, &base_stem);
+            let rel_md = if rel_dir.is_empty() {
+                format!("{stem}.md")
+            } else {
+                format!("{rel_dir}/{stem}.md")
+            };
+            self.planned_stems.insert(page.id.clone(), stem.clone());
+            self.page_rel_paths.insert(page.id.clone(), rel_md);
+            let has_non_row_children = self
+                .children_by_parent
+                .get(&Some(page.id.clone()))
+                .is_some_and(|kids| kids.iter().any(|k| k.kind != PageKind::Row));
+            if has_non_row_children {
+                let child_rel = if rel_dir.is_empty() {
+                    stem
+                } else {
+                    format!("{rel_dir}/{stem}")
+                };
+                self.plan_tree(Some(&page.id), &child_rel, depth + 1);
+            }
+        }
+    }
+
     fn export_tree(
         &mut self,
         parent_id: Option<&Id>,
@@ -367,7 +308,6 @@ impl<'a> ExportCtx<'a> {
         std::fs::create_dir_all(dir)
             .map_err(|e| CoreError::InvalidInput(format!("create_dir {}: {e}", dir.display())))?;
 
-        let mut used_stems = HashSet::new();
         for page in siblings {
             if page.kind == PageKind::Row {
                 continue;
@@ -377,14 +317,19 @@ impl<'a> ExportCtx<'a> {
             } else {
                 page.title.trim()
             };
-            let base_stem = sanitize_filename(title);
-            let stem = allocate_unique_stem(&mut used_stems, &base_stem);
+            let stem = self
+                .planned_stems
+                .get(&page.id)
+                .cloned()
+                .unwrap_or_else(|| sanitize_filename(title));
+            let rel_md = self.page_rel_paths.get(&page.id).cloned().unwrap_or_else(|| {
+                if rel_dir.is_empty() {
+                    format!("{stem}.md")
+                } else {
+                    format!("{rel_dir}/{stem}.md")
+                }
+            });
             let md_path = dir.join(format!("{stem}.md"));
-            let rel_md = if rel_dir.is_empty() {
-                format!("{stem}.md")
-            } else {
-                format!("{rel_dir}/{stem}.md")
-            };
 
             let mut md = String::new();
             let icon_prefix = page
@@ -516,16 +461,18 @@ pub fn render_page_markdown(store: &dyn Store, page: &Page) -> CoreResult<String
         .into_iter()
         .map(|p| (p.id.clone(), p))
         .collect();
-    let tmp = std::env::temp_dir();
+    // 纯渲染：不触碰任何文件系统路径（资源保留原始 URL）
     let mut ctx = ExportCtx {
         store,
-        output_root: &tmp,
+        output_root: Path::new(""),
         asset_source_root: None,
         assets_copied: 0,
         copied_asset_map: HashMap::new(),
         used_asset_names: HashSet::new(),
         page_by_id,
         children_by_parent: HashMap::new(),
+        page_rel_paths: HashMap::new(),
+        planned_stems: HashMap::new(),
         index_lines: Vec::new(),
     };
     let mut md = format!("# {}\n\n", page.title);
@@ -583,8 +530,11 @@ pub fn export_workspace_markdown(
         used_asset_names: HashSet::new(),
         page_by_id,
         children_by_parent,
+        page_rel_paths: HashMap::new(),
+        planned_stems: HashMap::new(),
         index_lines: Vec::new(),
     };
+    ctx.plan_tree(None, "", 0);
 
     ctx.export_tree(None, output_dir, "", 0, &mut report)?;
     report.assets_copied = ctx.assets_copied;
@@ -603,147 +553,4 @@ pub fn export_workspace_markdown(
         .map_err(|e| CoreError::InvalidInput(format!("write {}: {e}", index_path.display())))?;
 
     Ok(report)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use crate::import::import_path;
-    use crate::model::{PageStyle, RichText};
-    use crate::repo::{CreatePageInput, SqliteStore};
-
-    #[test]
-    fn sanitize_filename_handles_special_chars() {
-        assert_eq!(sanitize_filename("  产品/规划: Q1? "), "产品_规划_ Q1_");
-        assert_eq!(sanitize_filename("..."), "Untitled");
-        assert_eq!(sanitize_filename(""), "Untitled");
-    }
-
-    #[test]
-    fn export_workspace_markdown_tree_assets_and_databases() {
-        let store = SqliteStore::open_in_memory("exp-test").unwrap();
-        let tmp_root = std::env::temp_dir().join(format!("runotion-exp-test-{}", Id::new()));
-        let media_dir = tmp_root.join("media");
-        let out_dir = tmp_root.join("exported");
-        std::fs::create_dir_all(&media_dir).unwrap();
-
-        // 写入一个虚拟本地图片资产
-        let sample_img = media_dir.join("arch.png");
-        std::fs::write(&sample_img, b"PNG-MOCK-BYTES").unwrap();
-
-        let root_page = store
-            .create_page(CreatePageInput {
-                parent_id: None,
-                kind: PageKind::Page,
-                title: "项目总览".into(),
-                icon: Some("📘".into()),
-                cover: None,
-                style: PageStyle::default(),
-                after_id: None,
-            })
-            .unwrap();
-        let b1 = store
-            .create_block(
-                &root_page.id,
-                None,
-                None,
-                BlockKind::Heading { level: 2 },
-                RichText::from_plain("里程碑"),
-            )
-            .unwrap();
-        let b2 = store
-            .create_block(
-                &root_page.id,
-                None,
-                Some(&b1.id),
-                BlockKind::Todo { checked: true },
-                RichText::from_plain("完成全库导出"),
-            )
-            .unwrap();
-        let tog = store
-            .create_block(
-                &root_page.id,
-                None,
-                Some(&b2.id),
-                BlockKind::Toggle { collapsed: true },
-                RichText::from_plain("隐藏备注"),
-            )
-            .unwrap();
-        let _child_b = store
-            .create_block(
-                &root_page.id,
-                Some(tog.id.clone()),
-                None,
-                BlockKind::Paragraph,
-                RichText::from_plain("折叠块内正文绝不丢失"),
-            )
-            .unwrap();
-        let _img_b = store
-            .create_block(
-                &root_page.id,
-                None,
-                Some(&tog.id),
-                BlockKind::Image {
-                    file_id: None,
-                    url: Some("media/arch.png".into()),
-                    caption: "架构图".into(),
-                    width_pct: 100,
-                },
-                RichText::empty(),
-            )
-            .unwrap();
-
-        // 子页面 + 数据库
-        let child_page = store
-            .create_page(CreatePageInput {
-                parent_id: Some(root_page.id.clone()),
-                kind: PageKind::Page,
-                title: "设计细节".into(),
-                icon: None,
-                cover: None,
-                style: PageStyle::default(),
-                after_id: None,
-            })
-            .unwrap();
-        let _ = store
-            .create_block(
-                &child_page.id,
-                None,
-                None,
-                BlockKind::Code {
-                    language: "rust".into(),
-                },
-                RichText::from_plain("fn run() {}"),
-            )
-            .unwrap();
-        let _db = store
-            .create_default_database(None, "任务台账".into(), Some("🗂️".into()))
-            .unwrap();
-
-        let report =
-            export_workspace_markdown(&store, &out_dir, Some(&tmp_root)).unwrap();
-        assert_eq!(report.pages_exported, 2);
-        assert_eq!(report.databases_exported, 1);
-        assert_eq!(report.assets_copied, 1);
-
-        let root_md = std::fs::read_to_string(out_dir.join("项目总览.md")).unwrap();
-        assert!(root_md.contains("## 里程碑"));
-        assert!(root_md.contains("- [x] 完成全库导出"));
-        assert!(root_md.contains("折叠块内正文绝不丢失"));
-        assert!(root_md.contains("![架构图](assets/arch.png)"));
-        assert!(out_dir.join("assets/arch.png").is_file());
-        assert!(out_dir.join("项目总览/设计细节.md").is_file());
-        assert!(out_dir.join("任务台账.md").is_file());
-        assert!(out_dir.join("任务台账.csv").is_file());
-        assert!(out_dir.join("INDEX.md").is_file());
-
-        // 回环验证：导出的文件夹可以直接通过 import_path 导回另一个空库
-        let store2 = SqliteStore::open_in_memory("reimp-test").unwrap();
-        let imp = import_path(&store2, &out_dir, None).unwrap();
-        assert!(imp.pages_created >= 3);
-        assert_eq!(imp.databases_created, 1);
-
-        let _ = std::fs::remove_dir_all(&tmp_root);
-    }
 }

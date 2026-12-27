@@ -4,37 +4,113 @@ use super::list_blocks_conn;
 use crate::error::CoreResult;
 use crate::id::Id;
 use crate::model::{Block, Page, PageKind, SearchHit};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-pub(super) fn insert_page_fts(conn: &Connection, page_id: &Id, title: &str) -> CoreResult<()> {
+fn entity_key(page_id: &Id, block_id: &str) -> String {
+    if block_id.is_empty() {
+        format!("page:{}", page_id.as_str())
+    } else {
+        format!("block:{block_id}")
+    }
+}
+
+/// 写入或原地更新 FTS 行，并通过 `search_entity_rowid` 映射实现 O(1) 定位与删除
+fn upsert_fts_row(
+    conn: &Connection,
+    page_id: &Id,
+    block_id: &str,
+    title: &str,
+    body: &str,
+) -> CoreResult<()> {
+    let key = entity_key(page_id, block_id);
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT fts_rowid FROM search_entity_rowid WHERE entity_key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(rowid) = existing {
+        conn.execute(
+            "UPDATE search_fts SET page_id = ?2, block_id = ?3, title = ?4, body = ?5 WHERE rowid = ?1",
+            params![rowid, page_id.as_str(), block_id, title, body],
+        )?;
+        return Ok(());
+    }
     conn.execute(
-        "INSERT INTO search_fts (page_id, block_id, title, body) VALUES (?1, '', ?2, '')",
-        params![page_id.as_str(), title],
+        "INSERT INTO search_fts (page_id, block_id, title, body) VALUES (?1, ?2, ?3, ?4)",
+        params![page_id.as_str(), block_id, title, body],
+    )?;
+    let rowid = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT OR REPLACE INTO search_entity_rowid (entity_key, page_id, fts_rowid) \
+         VALUES (?1, ?2, ?3)",
+        params![key, page_id.as_str(), rowid],
     )?;
     Ok(())
 }
 
+pub(super) fn insert_page_fts(conn: &Connection, page_id: &Id, title: &str) -> CoreResult<()> {
+    upsert_fts_row(conn, page_id, "", title, "")
+}
+
+pub(super) fn update_page_title_fts(conn: &Connection, page_id: &Id, title: &str) -> CoreResult<()> {
+    upsert_fts_row(conn, page_id, "", title, "")
+}
+
 pub(super) fn delete_page_fts(conn: &Connection, page_id: &Id) -> CoreResult<()> {
+    let rowids: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT fts_rowid FROM search_entity_rowid WHERE page_id = ?1",
+        )?;
+        let mapped = stmt.query_map(params![page_id.as_str()], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for row in mapped {
+            ids.push(row?);
+        }
+        ids
+    };
+    for rowid in rowids {
+        conn.execute("DELETE FROM search_fts WHERE rowid = ?1", params![rowid])?;
+    }
     conn.execute(
-        "DELETE FROM search_fts WHERE page_id = ?1",
+        "DELETE FROM search_entity_rowid WHERE page_id = ?1",
         params![page_id.as_str()],
     )?;
     Ok(())
 }
 
 pub(super) fn refresh_block_fts(conn: &Connection, block: &Block, page_active: bool) -> CoreResult<()> {
-    conn.execute(
-        "DELETE FROM search_fts WHERE block_id = ?1",
-        params![block.id.as_str()],
-    )?;
+    delete_block_fts_by_block(conn, &block.id)?;
     if page_active {
+        upsert_fts_row(
+            conn,
+            &block.page_id,
+            block.id.as_str(),
+            "",
+            &block.content.plain_text(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn delete_block_fts_by_block(
+    conn: &Connection,
+    block_id: &Id,
+) -> CoreResult<()> {
+    let key = format!("block:{}", block_id.as_str());
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT fts_rowid FROM search_entity_rowid WHERE entity_key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(rowid) = existing {
+        conn.execute("DELETE FROM search_fts WHERE rowid = ?1", params![rowid])?;
         conn.execute(
-            "INSERT INTO search_fts (page_id, block_id, title, body) VALUES (?1, ?2, '', ?3)",
-            params![
-                block.page_id.as_str(),
-                block.id.as_str(),
-                block.content.plain_text()
-            ],
+            "DELETE FROM search_entity_rowid WHERE entity_key = ?1",
+            params![key],
         )?;
     }
     Ok(())
@@ -47,13 +123,12 @@ pub(super) fn rebuild_page_fts(conn: &Connection, page: &Page) -> CoreResult<()>
     }
     insert_page_fts(conn, &page.id, &page.title)?;
     for block in list_blocks_conn(conn, &page.id)? {
-        conn.execute(
-            "INSERT INTO search_fts (page_id, block_id, title, body) VALUES (?1, ?2, '', ?3)",
-            params![
-                block.page_id.as_str(),
-                block.id.as_str(),
-                block.content.plain_text()
-            ],
+        upsert_fts_row(
+            conn,
+            &block.page_id,
+            block.id.as_str(),
+            "",
+            &block.content.plain_text(),
         )?;
     }
     Ok(())

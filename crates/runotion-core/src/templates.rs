@@ -323,13 +323,13 @@ fn build_projects_tasks(store: &dyn Store, parent_id: Option<Id>) -> CoreResult<
             ));
         }
         let row = store.create_db_row(&db.id, title.to_string(), &vals)?;
-        let _ = store.create_block(
+        store.create_block(
             &row.page.id,
             None,
             None,
             BlockKind::Paragraph,
             RichText::from_plain("点击右侧或下方直接记录任务详情、参考链接与进展复盘。"),
-        );
+        )?;
     }
     Ok(db)
 }
@@ -409,12 +409,21 @@ fn build_reading_library(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
         }),
         "a4",
     )?;
+    let p_date = add_prop(
+        store,
+        &db.id,
+        "读完日期",
+        PropertyType::Date,
+        PropertyConfig::default(),
+        None,
+        "a5",
+    )?;
 
     seed_5_views(
         store,
         &db.id,
         Some(p_status.id.clone()),
-        None,
+        Some(p_date.id.clone()),
         DbViewType::Gallery,
     )?;
 
@@ -424,6 +433,7 @@ fn build_reading_library(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
             "已读完",
             "系统设计",
             9.6,
+            "2026-12-20",
             "以日志和不可变事件流思考复制、分区与最终一致性。",
         ),
         (
@@ -431,6 +441,7 @@ fn build_reading_library(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
             "在读",
             "人文历史",
             9.2,
+            "2026-12-26",
             "留白、字阶与行高节奏决定数字阅读的呼吸感。",
         ),
         (
@@ -438,11 +449,12 @@ fn build_reading_library(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
             "想读",
             "商业思考",
             9.0,
+            "2026-12-30",
             "理解存量、流量与反馈回路，找到高杠杆干预点。",
         ),
     ];
-    for (title, st, cat, score, note) in books {
-        let _ = store.create_db_row(
+    for (title, st, cat, score, due, note) in books {
+        store.create_db_row(
             &db.id,
             title.to_string(),
             &[
@@ -459,6 +471,13 @@ fn build_reading_library(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
                     },
                 ),
                 (p_score.id.clone(), PropertyValue::Number { value: score }),
+                (
+                    p_date.id.clone(),
+                    PropertyValue::Date {
+                        start: due.to_string(),
+                        end: None,
+                    },
+                ),
                 (
                     p_ai.id.clone(),
                     PropertyValue::Text {
@@ -641,15 +660,15 @@ fn build_meeting_notes(store: &dyn Store, parent_id: Option<Id>) -> CoreResult<P
             ),
         ],
     )?;
-    let _ = store.create_block(
+    store.create_block(
         &r1.page.id,
         None,
         None,
         BlockKind::Todo { checked: false },
         RichText::from_plain("完成 Linux 桌面与 iOS 真机同步回归验证"),
-    );
+    )?;
 
-    let _ = store.create_db_row(
+    store.create_db_row(
         &db.id,
         "下周迭代启动会".to_string(),
         &[
@@ -732,31 +751,67 @@ fn build_zettelkasten_kb(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
         }),
         "a3",
     )?;
+    let p_status = add_prop(
+        store,
+        &db.id,
+        "整理状态",
+        PropertyType::Status,
+        PropertyConfig {
+            options: vec![
+                SelectOption::new("待整理", "gray"),
+                SelectOption::new("已归档", "green"),
+            ],
+            ..Default::default()
+        },
+        None,
+        "a4",
+    )?;
+    let p_date = add_prop(
+        store,
+        &db.id,
+        "复习日期",
+        PropertyType::Date,
+        PropertyConfig::default(),
+        None,
+        "a5",
+    )?;
 
-    seed_5_views(store, &db.id, None, None, DbViewType::List)?;
+    seed_5_views(
+        store,
+        &db.id,
+        Some(p_status.id.clone()),
+        Some(p_date.id.clone()),
+        DbViewType::List,
+    )?;
 
     let cards = [
         (
             "HLC 混合逻辑时钟实现无锁多端合并",
             vec!["Local-First", "Rust"],
             "https://cse.buffalo.edu/tech-reports/2014-04.pdf",
+            "已归档",
+            "2026-12-22",
             "结合物理时间与逻辑计数器，保证离线事件全序收敛。",
         ),
         (
             "AG-UI 协议让流式 Agent 与 UI 状态解耦",
             vec!["AI Agent", "Rust"],
             "https://docs.ag-ui.com",
+            "待整理",
+            "2026-12-26",
             "统一文本流、工具调用轨迹与原子撤销事件契约。",
         ),
         (
             "极简纸白界面降低认知噪音",
             vec!["设计系统"],
             "https://www.notion.so",
+            "待整理",
+            "2026-12-30",
             "克制边框与层级，让内容与思考本身成为视觉绝对主角。",
         ),
     ];
-    for (title, tags, url, summary) in cards {
-        let _ = store.create_db_row(
+    for (title, tags, url, status, due, summary) in cards {
+        store.create_db_row(
             &db.id,
             title.to_string(),
             &[
@@ -773,6 +828,19 @@ fn build_zettelkasten_kb(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
                     },
                 ),
                 (
+                    p_status.id.clone(),
+                    PropertyValue::Status {
+                        value: status.to_string(),
+                    },
+                ),
+                (
+                    p_date.id.clone(),
+                    PropertyValue::Date {
+                        start: due.to_string(),
+                        end: None,
+                    },
+                ),
+                (
                     p_ai.id.clone(),
                     PropertyValue::Text {
                         value: summary.to_string(),
@@ -785,7 +853,7 @@ fn build_zettelkasten_kb(store: &dyn Store, parent_id: Option<Id>) -> CoreResult
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::repo::SqliteStore;

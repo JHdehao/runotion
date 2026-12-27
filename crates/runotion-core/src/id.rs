@@ -121,7 +121,19 @@ pub mod position {
     }
 
     /// 返回严格位于 `prev` 与 `next` 之间的排序键（满足 `prev < out < next`）
+    ///
+    /// 当输入不满足 `prev < next`（例如多端离线合并产生重复 position）时，严格介于两者
+    /// 之间的键不存在；此处退化为返回严格大于 `prev` 的键（`prev == next`）或最小键 `"0"`
+    /// （`next` 为空），保证结果始终大于 `prev` 且不会静默产生越界值。
     pub fn between(prev: Option<&str>, next: Option<&str>) -> String {
+        if let (Some(p), Some(n)) = (prev, next)
+            && p >= n
+        {
+            return after(p);
+        }
+        if next.is_some_and(str::is_empty) {
+            return "0".to_string();
+        }
         let a = prev.unwrap_or("").as_bytes();
         let b = next.unwrap_or("").as_bytes();
 
@@ -175,7 +187,7 @@ pub mod position {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -207,5 +219,17 @@ mod tests {
             assert!(p1 < mid && mid < cur);
             cur = mid;
         }
+    }
+
+    #[test]
+    fn fractional_index_handles_equal_or_inverted_bounds() {
+        // 多端同步产生重复 position 时，不再返回既不 > prev 也不 < next 的歧义值
+        let p = "M".to_string();
+        let eq = position::between(Some(&p), Some(&p));
+        assert!(eq > p);
+        let inverted = position::between(Some("Z"), Some("A"));
+        assert!(inverted.as_str() > "Z");
+        let empty_next = position::between(None, Some(""));
+        assert_eq!(empty_next, "0");
     }
 }

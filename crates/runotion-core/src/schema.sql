@@ -5,7 +5,8 @@ PRAGMA synchronous = NORMAL;
 
 CREATE TABLE IF NOT EXISTS pages (
     id          TEXT PRIMARY KEY,
-    parent_id   TEXT REFERENCES pages(id) ON DELETE SET NULL,
+    parent_id   TEXT REFERENCES pages(id) ON DELETE SET NULL
+                CHECK (parent_id IS NULL OR parent_id <> id),
     kind        TEXT NOT NULL CHECK (kind IN ('page', 'database', 'row')),
     title       TEXT NOT NULL DEFAULT '',
     icon        TEXT,
@@ -26,7 +27,8 @@ CREATE INDEX IF NOT EXISTS idx_pages_trash ON pages(trashed_at DESC) WHERE trash
 CREATE TABLE IF NOT EXISTS blocks (
     id              TEXT PRIMARY KEY,
     page_id         TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
-    parent_block_id TEXT REFERENCES blocks(id) ON DELETE CASCADE,
+    parent_block_id TEXT REFERENCES blocks(id) ON DELETE CASCADE
+                    CHECK (parent_block_id IS NULL OR parent_block_id <> id),
     kind_json       TEXT NOT NULL,
     content_json    TEXT NOT NULL,
     plain_text      TEXT NOT NULL DEFAULT '',
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS blocks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_blocks_page_parent_pos ON blocks(page_id, parent_block_id, position);
+CREATE INDEX IF NOT EXISTS idx_blocks_parent ON blocks(parent_block_id);
 
 -- Phase 3 数据库引擎预留表（Day 1 统一落 Schema 避免迁移碎裂）
 CREATE TABLE IF NOT EXISTS db_properties (
@@ -50,6 +53,7 @@ CREATE TABLE IF NOT EXISTS db_properties (
     updated_at       INTEGER NOT NULL,
     hlc              TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_db_properties_database ON db_properties(database_id);
 
 CREATE TABLE IF NOT EXISTS row_values (
     row_id      TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
@@ -59,6 +63,7 @@ CREATE TABLE IF NOT EXISTS row_values (
     hlc         TEXT NOT NULL,
     PRIMARY KEY (row_id, property_id)
 );
+CREATE INDEX IF NOT EXISTS idx_row_values_property ON row_values(property_id);
 
 CREATE TABLE IF NOT EXISTS db_views (
     id          TEXT PRIMARY KEY,
@@ -70,6 +75,7 @@ CREATE TABLE IF NOT EXISTS db_views (
     updated_at  INTEGER NOT NULL,
     hlc         TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_db_views_database ON db_views(database_id);
 
 -- SHA-256 内容寻址本地附件表
 CREATE TABLE IF NOT EXISTS files (
@@ -84,6 +90,7 @@ CREATE TABLE IF NOT EXISTS files (
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256);
+CREATE INDEX IF NOT EXISTS idx_files_page ON files(page_id);
 
 -- Phase 2 内置 AI 会话持久化
 CREATE TABLE IF NOT EXISTS ai_threads (
@@ -103,6 +110,7 @@ CREATE TABLE IF NOT EXISTS ai_messages (
     tx_id      TEXT,
     created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_ai_messages_thread ON ai_messages(thread_id);
 
 -- 事务历史日志（Undo/Redo 与 AI 一键回滚）
 CREATE TABLE IF NOT EXISTS tx_journal (
@@ -129,6 +137,18 @@ CREATE TABLE IF NOT EXISTS sync_ops (
     synced       INTEGER NOT NULL DEFAULT 0
 );
 
+-- 远端同步操作中因依赖（父页面/父块/数据库/属性/行）尚未到达而暂缓应用的操作，
+-- 待依赖补齐后自动重试，不阻塞后续同步游标
+CREATE TABLE IF NOT EXISTS deferred_sync_ops (
+    id           TEXT PRIMARY KEY,
+    entity_type  TEXT NOT NULL,
+    entity_id    TEXT NOT NULL,
+    op_kind      TEXT NOT NULL CHECK (op_kind IN ('upsert', 'delete')),
+    payload_json TEXT NOT NULL,
+    hlc          TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_sync_ops_pending ON sync_ops(synced, seq);
 
 -- 本地偏好与 AI 模型配置
@@ -146,3 +166,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
     body,
     tokenize = 'unicode61 remove_diacritics 2'
 );
+
+-- FTS5 逻辑键 → rowid 映射表：让按 block/page 的刷新与删除降为 O(1) rowid 定位
+CREATE TABLE IF NOT EXISTS search_entity_rowid (
+    entity_key TEXT PRIMARY KEY,
+    page_id    TEXT NOT NULL,
+    fts_rowid  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_entity_page ON search_entity_rowid(page_id);

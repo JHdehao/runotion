@@ -128,6 +128,35 @@ pub trait Store {
         quick_search: Option<&str>,
     ) -> CoreResult<DatabaseQueryResult>;
 
+    /// 批量追加顶层块（默认逐块调用 `create_block`，存储层可覆盖为单事务批量写入）
+    fn create_blocks_append(
+        &self,
+        page_id: &Id,
+        blocks: &[(BlockKind, RichText)],
+    ) -> CoreResult<Vec<Block>> {
+        let mut out = Vec::with_capacity(blocks.len());
+        let mut last: Option<Id> = None;
+        for (kind, content) in blocks {
+            let block =
+                self.create_block(page_id, None, last.as_ref(), kind.clone(), content.clone())?;
+            last = Some(block.id.clone());
+            out.push(block);
+        }
+        Ok(out)
+    }
+
+    /// 批量创建数据库行（默认逐行调用 `create_db_row`，存储层可覆盖为单事务批量写入）
+    fn create_db_rows(
+        &self,
+        database_id: &Id,
+        rows: &[(String, Vec<(Id, PropertyValue)>)],
+    ) -> CoreResult<usize> {
+        for (title, values) in rows {
+            self.create_db_row(database_id, title.clone(), values)?;
+        }
+        Ok(rows.len())
+    }
+
     /// Phase 2 内置 AI 会话与消息持久化
     fn upsert_ai_thread(&self, thread: &AiThread) -> CoreResult<AiThread>;
     fn list_ai_threads(&self, limit: usize) -> CoreResult<Vec<AiThread>>;
@@ -152,22 +181,63 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    pub fn open(path: impl AsRef<Path>, device_id: impl Into<String>) -> CoreResult<Self> {
-        let conn = Connection::open(path)?;
+    fn init_connection(conn: Connection, device_id: &str) -> CoreResult<Self> {
+        // 多连接/多进程（桌面端 + runotion-syncd）并发写时等待锁释放，避免瞬时 SQLITE_BUSY
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA_SQL)?;
+        // 为旧库回填 FTS 行号映射（幂等；新库为空查询零开销）
+        conn.execute(
+            "INSERT OR REPLACE INTO search_entity_rowid (entity_key, page_id, fts_rowid) \
+             SELECT CASE WHEN block_id = '' THEN 'page:' || page_id ELSE 'block:' || block_id END, \
+                    page_id, rowid \
+             FROM search_fts ORDER BY rowid ASC",
+            [],
+        )?;
+        let mut clock = Hlc::new(device_id);
+        // 用库内（含 sync_ops 与实体表）已持久化的最大 HLC 推进本地时钟，
+        // 避免重启或时钟回拨后生成比历史/远端更小的 HLC 导致 LWW 丢失编辑。
+        let max_hlc: Option<String> = conn
+            .query_row(
+                "SELECT MAX(hlc) FROM ( \
+                    SELECT hlc FROM sync_ops \
+                    UNION ALL SELECT hlc FROM pages \
+                    UNION ALL SELECT hlc FROM blocks \
+                    UNION ALL SELECT hlc FROM db_properties \
+                    UNION ALL SELECT hlc FROM db_views \
+                    UNION ALL SELECT hlc FROM row_values \
+                 )",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        if let Some(remote) = max_hlc.as_deref().and_then(Hlc::from_lex_string) {
+            clock.observe(&remote, crate::id::now_ms());
+        }
         Ok(Self {
             conn: Mutex::new(conn),
-            clock: Mutex::new(Hlc::new(device_id)),
+            clock: Mutex::new(clock),
         })
+    }
+
+    pub fn open(path: impl AsRef<Path>, device_id: impl Into<String>) -> CoreResult<Self> {
+        let conn = Connection::open(path)?;
+        Self::init_connection(conn, &device_id.into())
     }
 
     pub fn open_in_memory(device_id: impl Into<String>) -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(SCHEMA_SQL)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-            clock: Mutex::new(Hlc::new(device_id)),
-        })
+        Self::init_connection(conn, &device_id.into())
+    }
+
+    /// 将远端操作携带的 HLC 融合进本地逻辑时钟，保证后续本地生成的 HLC 严格领先。
+    pub(crate) fn observe_hlc(&self, raw: &str) {
+        let Some(remote) = Hlc::from_lex_string(raw) else {
+            return;
+        };
+        if let Ok(mut clock) = self.clock.lock() {
+            clock.observe(&remote, crate::id::now_ms());
+        }
     }
 
     pub fn next_hlc(&self) -> CoreResult<String> {

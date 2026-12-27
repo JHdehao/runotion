@@ -3,7 +3,7 @@
 mod formula;
 mod query;
 
-pub use formula::eval_formula;
+pub use formula::{FormulaAst, eval_formula, eval_formula_ast, parse_formula};
 pub use query::execute_database_query;
 
 use crate::id::Id;
@@ -362,21 +362,8 @@ pub fn format_timestamp_date(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// 解析 `YYYY-MM-DD` 为自 Unix 纪元起的天数
-pub fn parse_iso_date_days(raw: &str) -> Option<i64> {
-    let prefix = raw.trim().get(..10)?;
-    let mut parts = prefix.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: u32 = parts.next()?.parse().ok()?;
-    let d: u32 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    Some(days_from_civil(y, m, d))
-}
-
-/// 解析 `YYYY-MM-DD` 为 `(year, month, day)`
-pub fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32)> {
+/// 解析并严格校验 `YYYY-MM-DD`：拒绝 `2026-02-31` 这类不存在的日期
+fn parse_ymd_checked(raw: &str) -> Option<(i32, u32, u32)> {
     let prefix = raw.trim().get(..10)?;
     let mut parts = prefix.split('-');
     let y: i32 = parts.next()?.parse().ok()?;
@@ -385,7 +372,23 @@ pub fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32)> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
+    // 往返校验：非法日期会被 days_from_civil 静默顺延到下月，必须拒绝
+    let days = days_from_civil(i64::from(y), m, d);
+    if civil_from_days(days) != (i64::from(y), m, d) {
+        return None;
+    }
     Some((y, m, d))
+}
+
+/// 解析 `YYYY-MM-DD` 为自 Unix 纪元起的天数
+pub fn parse_iso_date_days(raw: &str) -> Option<i64> {
+    let (y, m, d) = parse_ymd_checked(raw)?;
+    Some(days_from_civil(i64::from(y), m, d))
+}
+
+/// 解析 `YYYY-MM-DD` 为 `(year, month, day)`
+pub fn parse_iso_ymd(raw: &str) -> Option<(i32, u32, u32)> {
+    parse_ymd_checked(raw)
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -617,7 +620,7 @@ pub struct DatabaseQueryResult {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::model::{PageKind, PageStyle};
@@ -828,5 +831,191 @@ mod tests {
         assert_eq!(res.groups[0].rows.len(), 1);
         assert_eq!(res.groups[1].rows.len(), 1);
         assert_eq!(res.groups[2].rows.len(), 0);
+    }
+
+    #[test]
+    fn iso_dates_reject_impossible_calendar_days() {
+        assert!(parse_iso_ymd("2026-02-31").is_none());
+        assert!(parse_iso_ymd("2026-04-31").is_none());
+        assert!(parse_iso_ymd("2025-02-29").is_none());
+        assert!(parse_iso_date_days("2026-02-31").is_none());
+        assert_eq!(parse_iso_ymd("2024-02-29"), Some((2024, 2, 29)));
+        assert_eq!(parse_iso_ymd("2026-12-26"), Some((2026, 12, 26)));
+        assert!(parse_iso_date_days("2024-02-29").is_some());
+    }
+
+    #[test]
+    fn formula_dependencies_topo_sort_and_cycles_are_reported() {
+        let p_x = dummy_prop("原始", PropertyType::Number, PropertyConfig::default());
+        let p_b = dummy_prop(
+            "B",
+            PropertyType::Formula,
+            PropertyConfig {
+                formula_expr: Some(r#"prop("原始") + 1"#.into()),
+                ..Default::default()
+            },
+        );
+        let p_a = dummy_prop(
+            "A",
+            PropertyType::Formula,
+            PropertyConfig {
+                formula_expr: Some(r#"prop("B") * 2"#.into()),
+                ..Default::default()
+            },
+        );
+        let p_clear = dummy_prop(
+            "清空",
+            PropertyType::Formula,
+            PropertyConfig {
+                formula_expr: None,
+                ..Default::default()
+            },
+        );
+
+        let row = DbRow {
+            page: dummy_page("行"),
+            values: [
+                (p_x.id.clone(), PropertyValue::Number { value: 4.0 }),
+                // 模拟残留原始值：公式属性必须重算/清空而非沿用
+                (p_a.id.clone(), PropertyValue::Number { value: 999.0 }),
+                (p_clear.id.clone(), PropertyValue::Number { value: 123.0 }),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        // A 声明在 B 之前，仍应按依赖先算 B 再算 A
+        let props = vec![p_a.clone(), p_b.clone(), p_x.clone(), p_clear.clone()];
+        let res = execute_database_query(&props, &[row], &HashMap::new(), &DbViewConfig::default(), None);
+        assert_eq!(
+            res.rows[0].values.get(&p_b.id),
+            Some(&PropertyValue::Number { value: 5.0 })
+        );
+        assert_eq!(
+            res.rows[0].values.get(&p_a.id),
+            Some(&PropertyValue::Number { value: 10.0 })
+        );
+        assert!(!res.rows[0].values.contains_key(&p_clear.id));
+
+        // 循环引用必须显式报错而非静默读到旧值
+        let p_cycle1 = dummy_prop(
+            "C1",
+            PropertyType::Formula,
+            PropertyConfig {
+                formula_expr: Some(r#"prop("C2") + 1"#.into()),
+                ..Default::default()
+            },
+        );
+        let p_cycle2 = dummy_prop(
+            "C2",
+            PropertyType::Formula,
+            PropertyConfig {
+                formula_expr: Some(r#"prop("C1") + 1"#.into()),
+                ..Default::default()
+            },
+        );
+        let res_cycle = execute_database_query(
+            &[p_cycle1.clone(), p_cycle2.clone()],
+            &[DbRow {
+                page: dummy_page("环"),
+                values: HashMap::new(),
+            }],
+            &HashMap::new(),
+            &DbViewConfig::default(),
+            None,
+        );
+        for pid in [&p_cycle1.id, &p_cycle2.id] {
+            match res_cycle.rows[0].values.get(pid) {
+                Some(PropertyValue::Text { value }) => {
+                    assert!(value.contains("cycle"), "unexpected cycle error: {value}")
+                }
+                other => panic!("expected cycle error text, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_and_checkbox_filters_sort_and_group_fallback() {
+        let p_num = dummy_prop("数值", PropertyType::Number, PropertyConfig::default());
+        let p_check = dummy_prop("完成", PropertyType::Checkbox, PropertyConfig::default());
+        let rows = vec![
+            DbRow {
+                page: dummy_page("空值行"),
+                values: HashMap::new(),
+            },
+            DbRow {
+                page: dummy_page("值行"),
+                values: [
+                    (p_num.id.clone(), PropertyValue::Number { value: 3.5 }),
+                    (p_check.id.clone(), PropertyValue::Checkbox { value: true }),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        ];
+
+        let filter_num = DbViewConfig {
+            filter: FilterGroup {
+                combinator: FilterCombinator::And,
+                rules: vec![FilterRule {
+                    property_id: p_num.id.clone(),
+                    op: FilterOp::Equals,
+                    value: "3.5".into(),
+                }],
+            },
+            ..Default::default()
+        };
+        let res = execute_database_query(&[p_num.clone(), p_check.clone()], &rows, &HashMap::new(), &filter_num, None);
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].page.title, "值行");
+
+        let filter_check = DbViewConfig {
+            filter: FilterGroup {
+                combinator: FilterCombinator::And,
+                rules: vec![FilterRule {
+                    property_id: p_check.id.clone(),
+                    op: FilterOp::Equals,
+                    value: "true".into(),
+                }],
+            },
+            ..Default::default()
+        };
+        let res = execute_database_query(&[p_num.clone(), p_check.clone()], &rows, &HashMap::new(), &filter_check, None);
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].page.title, "值行");
+
+        // 降序排序空值仍沉底
+        let sort_desc = DbViewConfig {
+            sorts: vec![SortRule {
+                property_id: p_num.id.clone(),
+                direction: SortDirection::Desc,
+            }],
+            ..Default::default()
+        };
+        let res = execute_database_query(&[p_num.clone(), p_check.clone()], &rows, &HashMap::new(), &sort_desc, None);
+        assert_eq!(res.rows[0].page.title, "值行");
+        assert_eq!(res.rows[1].page.title, "空值行");
+
+        // 显式指定不存在的分组属性：保持单一「全部」分组，不再静默回退
+        let missing_group = DbViewConfig {
+            group_by_property_id: Some(Id::from_raw("missing-group-prop")),
+            ..Default::default()
+        };
+        let p_select = dummy_prop(
+            "状态下拉",
+            PropertyType::Select,
+            PropertyConfig {
+                options: vec![SelectOption::new("A", "blue")],
+                ..Default::default()
+            },
+        );
+        let res = execute_database_query(
+            &[p_select, p_num, p_check],
+            &rows,
+            &HashMap::new(),
+            &missing_group,
+            None,
+        );
+        assert_eq!(res.groups.len(), 1);
+        assert_eq!(res.groups[0].key, "全部");
     }
 }

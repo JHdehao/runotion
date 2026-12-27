@@ -9,7 +9,7 @@
 
 use crate::id::{Id, now_ms, position};
 use crate::model::{Block, BlockKind, RichText};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 扁平化后的可渲染块视图项（带嵌套缩进深度与编号信息）
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,7 +84,21 @@ pub fn flatten_visible_blocks(blocks: &[Block]) -> Vec<FlatBlockItem> {
     }
 
     let mut out = Vec::with_capacity(blocks.len());
-    visit_children(None, 0, &by_parent, &mut out);
+    let mut claimed: HashSet<Id> = HashSet::with_capacity(blocks.len());
+    visit_children(None, 0, &by_parent, &mut claimed, &mut out, false);
+
+    // 父链成环或父块不在本页快照中的块不会从根可达：按排序顺序兜底作为根节点渲染，
+    // 避免这些已持久化的块永久不可见；claimed 保证环路不会无限递归，折叠子树不误露。
+    if claimed.len() < blocks.len() {
+        let mut orphans: Vec<&Block> = blocks
+            .iter()
+            .filter(|b| !claimed.contains(&b.id))
+            .collect();
+        orphans.sort_by(|a, b| a.position.cmp(&b.position).then_with(|| a.id.cmp(&b.id)));
+        for block in orphans {
+            visit_block(block, 0, &by_parent, &mut claimed, &mut out);
+        }
+    }
     out
 }
 
@@ -92,7 +106,9 @@ fn visit_children(
     parent: Option<&Id>,
     depth: usize,
     by_parent: &HashMap<Option<Id>, Vec<&Block>>,
+    claimed: &mut HashSet<Id>,
     out: &mut Vec<FlatBlockItem>,
+    hidden: bool,
 ) {
     let key = parent.cloned();
     let Some(siblings) = by_parent.get(&key) else {
@@ -101,6 +117,9 @@ fn visit_children(
 
     let mut numbered_counter = 0usize;
     for block in siblings {
+        if claimed.contains(&block.id) {
+            continue;
+        }
         let list_index = if matches!(block.kind, BlockKind::NumberedList) {
             numbered_counter += 1;
             Some(numbered_counter)
@@ -108,41 +127,88 @@ fn visit_children(
             numbered_counter = 0;
             None
         };
+        visit_block_with_index(
+            block,
+            depth,
+            list_index,
+            by_parent,
+            claimed,
+            out,
+            hidden,
+        );
+    }
+}
 
-        let children_key = Some(block.id.clone());
-        let has_children = by_parent
-            .get(&children_key)
-            .is_some_and(|c| !c.is_empty());
+fn visit_block(
+    block: &Block,
+    depth: usize,
+    by_parent: &HashMap<Option<Id>, Vec<&Block>>,
+    claimed: &mut HashSet<Id>,
+    out: &mut Vec<FlatBlockItem>,
+) {
+    if claimed.contains(&block.id) {
+        return;
+    }
+    let list_index = if matches!(block.kind, BlockKind::NumberedList) {
+        Some(1)
+    } else {
+        None
+    };
+    visit_block_with_index(block, depth, list_index, by_parent, claimed, out, false);
+}
 
+fn visit_block_with_index(
+    block: &Block,
+    depth: usize,
+    list_index: Option<usize>,
+    by_parent: &HashMap<Option<Id>, Vec<&Block>>,
+    claimed: &mut HashSet<Id>,
+    out: &mut Vec<FlatBlockItem>,
+    hidden: bool,
+) {
+    if !claimed.insert(block.id.clone()) {
+        return;
+    }
+    let children_key = Some(block.id.clone());
+    let has_children = by_parent
+        .get(&children_key)
+        .is_some_and(|c| !c.is_empty());
+
+    if !hidden {
         out.push(FlatBlockItem {
             block_id: block.id.clone(),
             depth,
             list_index,
             has_children,
         });
+    }
 
-        let collapsed = matches!(block.kind, BlockKind::Toggle { collapsed: true });
-        if !collapsed && has_children {
-            visit_children(Some(&block.id), depth + 1, by_parent, out);
-        }
+    let collapsed = matches!(block.kind, BlockKind::Toggle { collapsed: true });
+    if has_children && (hidden || collapsed) {
+        // 折叠/隐藏子树仍需标记为已覆盖，避免孤儿兜底把它们误当成不可达块重新渲染
+        visit_children(
+            Some(&block.id),
+            depth + 1,
+            by_parent,
+            claimed,
+            out,
+            true,
+        );
+    } else if has_children {
+        visit_children(Some(&block.id), depth + 1, by_parent, claimed, out, false);
     }
 }
 
 /// Notion 规则：光标在块首按 Backspace 时
 /// - 若当前块不是普通 Paragraph（且可文本编辑），先降级为 Paragraph（返回 `Some(Paragraph)`）
 /// - 若已是 Paragraph，返回 `None`，由调用方执行与上一可见块合并
+/// - 若当前块不可文本编辑（Divider / Image / File / SubPage / Database 等），返回原类型
+///   （调用方据此不做合并与删除，避免误删非文本块及其子树）
 pub fn downgrade_kind_on_backspace(kind: &BlockKind) -> Option<BlockKind> {
     match kind {
         BlockKind::Paragraph => None,
-        BlockKind::Heading { .. }
-        | BlockKind::BulletedList
-        | BlockKind::NumberedList
-        | BlockKind::Todo { .. }
-        | BlockKind::Toggle { .. }
-        | BlockKind::Quote
-        | BlockKind::Callout { .. }
-        | BlockKind::Code { .. } => Some(BlockKind::Paragraph),
-        _ => None,
+        k if k.is_text_editable() => Some(BlockKind::Paragraph),
+        k => Some(k.clone()),
     }
 }
 
@@ -360,7 +426,7 @@ pub fn compute_reorder_block(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -450,6 +516,41 @@ mod tests {
     }
 
     #[test]
+    fn backspace_downgrade_only_affects_text_editable_kinds() {
+        assert_eq!(downgrade_kind_on_backspace(&BlockKind::Paragraph), None);
+        assert_eq!(
+            downgrade_kind_on_backspace(&BlockKind::Heading { level: 1 }),
+            Some(BlockKind::Paragraph)
+        );
+        assert_eq!(
+            downgrade_kind_on_backspace(&BlockKind::Code {
+                language: "rust".into()
+            }),
+            Some(BlockKind::Paragraph)
+        );
+        // 非文本可编辑块必须返回原类型（非 None），调用方不应合并/删除它们
+        let image = BlockKind::Image {
+            file_id: None,
+            url: Some("media/a.png".into()),
+            caption: "图".into(),
+            width_pct: 100,
+        };
+        assert_eq!(downgrade_kind_on_backspace(&image), Some(image.clone()));
+        assert_eq!(
+            downgrade_kind_on_backspace(&BlockKind::Divider),
+            Some(BlockKind::Divider)
+        );
+        assert_eq!(
+            downgrade_kind_on_backspace(&BlockKind::SubPage {
+                target_page_id: Id::from_raw("p2")
+            }),
+            Some(BlockKind::SubPage {
+                target_page_id: Id::from_raw("p2")
+            })
+        );
+    }
+
+    #[test]
     fn drag_reorder_moves_blocks_and_blocks_cycles() {
         let mut blocks = vec![
             mk("b1", None, BlockKind::Paragraph, "M"),
@@ -496,5 +597,19 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn flatten_visible_blocks_renders_cycles_and_orphans_once() {
+        let blocks = vec![
+            mk("a", Some("b"), BlockKind::Paragraph, "a0"),
+            mk("b", Some("a"), BlockKind::Paragraph, "a1"),
+            mk("orphan", Some("missing-parent"), BlockKind::Paragraph, "a2"),
+        ];
+        let flat = flatten_visible_blocks(&blocks);
+        let mut ids: Vec<&str> = flat.iter().map(|i| i.block_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["a", "b", "orphan"]);
+        assert_eq!(flat.len(), 3);
     }
 }

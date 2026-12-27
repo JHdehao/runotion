@@ -2,9 +2,90 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::id::{Id, now_ms};
-use crate::model::{AiMessageRecord, AiThread, TxRecord, TxSource};
+use crate::model::{AiMessageRecord, AiThread, Block, TxRecord, TxSource};
 use crate::repo::SqliteStore;
 use rusqlite::{OptionalExtension, params};
+
+/// `tx_journal` 保留的最大事务条数（含 undo/redo 快照），防止历史表无限膨胀
+const MAX_TX_JOURNAL_ROWS: i64 = 200;
+
+/// 校验 undo/redo 载荷在翻转 `undone` 前是否可应用：
+/// 拒绝截断/非法 JSON、空或跨页的旧版 `Vec<Block>`、以及未知 changeset 版本。
+fn payload_is_applicable(payload_json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_json) else {
+        return false;
+    };
+    match value {
+        serde_json::Value::Array(_) => match serde_json::from_str::<Vec<Block>>(payload_json) {
+            Ok(blocks) => {
+                let Some(first) = blocks.first() else {
+                    return false;
+                };
+                blocks.iter().all(|b| b.page_id == first.page_id)
+            }
+            Err(_) => false,
+        },
+        serde_json::Value::Object(map) => {
+            if let Some(version) = map.get("changeset_version") {
+                if version.as_u64() != Some(1) {
+                    return false;
+                }
+                let Some(pages) = map.get("pages").and_then(|v| v.as_array()) else {
+                    return false;
+                };
+                pages.iter().all(|snap| {
+                    snap.get("page_id").and_then(|v| v.as_str()).is_some()
+                        && snap.get("title").and_then(|v| v.as_str()).is_some()
+                        && snap.get("blocks").and_then(|v| v.as_array()).is_some()
+                })
+            } else {
+                // 兼容早期调用方/测试写入的任意 JSON 对象载荷
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+fn peek_tx_conn(conn: &rusqlite::Connection, undone_from: i64) -> CoreResult<Option<(i64, TxRecord)>> {
+    let select_sql = if undone_from == 1 {
+        "SELECT seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at \
+         FROM tx_journal WHERE undone = 1 ORDER BY seq ASC LIMIT 1"
+    } else {
+        "SELECT seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at \
+         FROM tx_journal WHERE undone = 0 ORDER BY seq DESC LIMIT 1"
+    };
+    let raw = conn
+        .query_row(select_sql, [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })
+        .optional()?;
+    let Some((seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at)) =
+        raw
+    else {
+        return Ok(None);
+    };
+    let source: TxSource = serde_json::from_str(&source_json).unwrap_or(TxSource::User);
+    Ok(Some((
+        seq,
+        TxRecord {
+            id: Id::from_raw(id),
+            source,
+            summary,
+            undo_payload_json,
+            redo_payload_json,
+            created_at,
+        },
+    )))
+}
 
 impl SqliteStore {
     /// 列出最近的事务历史记录（最新在前，返回 `(TxRecord, undone)`），供可视化历史回溯面板使用
@@ -71,6 +152,12 @@ impl SqliteStore {
                 ts
             ],
         )?;
+        // 保留窗口内最新 N 条，避免整页快照长期无限累积
+        tx.execute(
+            "DELETE FROM tx_journal WHERE seq NOT IN ( \
+                 SELECT seq FROM tx_journal ORDER BY seq DESC LIMIT ?1)",
+            params![MAX_TX_JOURNAL_ROWS],
+        )?;
         tx.commit()?;
         Ok(TxRecord {
             id,
@@ -82,52 +169,51 @@ impl SqliteStore {
         })
     }
 
-    pub(super) fn pop_tx(&self, undone_from: i64) -> CoreResult<Option<TxRecord>> {
+    /// 只读查看下一条可撤销/重做事务（不翻转 `undone`），供调用方应用载荷成功后再 `mark_tx`
+    pub fn peek_tx(&self, undone_from: i64) -> CoreResult<Option<(i64, TxRecord)>> {
         let conn = self.lock_conn()?;
-        let select_sql = if undone_from == 1 {
-            "SELECT seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at \
-             FROM tx_journal WHERE undone = 1 ORDER BY seq ASC LIMIT 1"
-        } else {
-            "SELECT seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at \
-             FROM tx_journal WHERE undone = 0 ORDER BY seq DESC LIMIT 1"
-        };
-        let tx = conn.unchecked_transaction()?;
-        let raw = tx
-            .query_row(select_sql, [], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .optional()?;
-        let Some((seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at)) =
-            raw
-        else {
-            tx.commit()?;
-            return Ok(None);
-        };
-        let source: TxSource = serde_json::from_str(&source_json)?;
-        let next_undone = if undone_from == 1 { 0_i64 } else { 1_i64 };
-        tx.execute(
-            "UPDATE tx_journal SET undone = ?1 WHERE seq = ?2",
-            params![next_undone, seq],
-        )?;
-        tx.commit()?;
-        Ok(Some(TxRecord {
-            id: Id::from_raw(id),
-            source,
-            summary,
-            undo_payload_json,
-            redo_payload_json,
-            created_at,
-        }))
+        peek_tx_conn(&conn, undone_from)
     }
 
+    /// 在载荷成功应用后显式更新某条事务的 `undone` 状态
+    pub fn mark_tx(&self, seq: i64, undone: bool) -> CoreResult<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE tx_journal SET undone = ?1 WHERE seq = ?2",
+            params![if undone { 1_i64 } else { 0_i64 }, seq],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn pop_tx(&self, undone_from: i64) -> CoreResult<Option<TxRecord>> {
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        loop {
+            let Some((seq, record)) = peek_tx_conn(&tx, undone_from)? else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            let payload = if undone_from == 1 {
+                &record.redo_payload_json
+            } else {
+                &record.undo_payload_json
+            };
+            let next_undone = if undone_from == 1 { 0_i64 } else { 1_i64 };
+            // 坏载荷直接跳过（不入栈但仍推进状态），避免卡死后续历史且不声称已生效
+            if payload_is_applicable(payload) {
+                tx.execute(
+                    "UPDATE tx_journal SET undone = ?1 WHERE seq = ?2",
+                    params![next_undone, seq],
+                )?;
+                tx.commit()?;
+                return Ok(Some(record));
+            }
+            tx.execute(
+                "UPDATE tx_journal SET undone = ?1 WHERE seq = ?2",
+                params![next_undone, seq],
+            )?;
+        }
+    }
     pub(super) fn upsert_ai_thread_impl(&self, thread: &AiThread) -> CoreResult<AiThread> {
         let conn = self.lock_conn()?;
         let ts = now_ms();
@@ -296,5 +382,61 @@ impl SqliteStore {
             params![key, value_json, now_ms()],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::repo::Store;
+
+    #[test]
+    fn tx_journal_is_bounded_to_max_rows() {
+        let store = SqliteStore::open_in_memory("tx-bound").unwrap();
+        for i in 0..220 {
+            store
+                .record_tx(
+                    TxSource::User,
+                    format!("tx-{i}"),
+                    "{}".into(),
+                    "{}".into(),
+                )
+                .unwrap();
+        }
+        let count: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM tx_journal", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_TX_JOURNAL_ROWS);
+        let oldest = store.list_recent_tx(100).unwrap();
+        assert_eq!(oldest.len(), 100);
+        assert_eq!(oldest[0].0.summary, "tx-219");
+    }
+
+    #[test]
+    fn pop_tx_skips_corrupt_payload_and_peek_mark_is_two_phase() {
+        let store = SqliteStore::open_in_memory("tx-corrupt").unwrap();
+        let good = store
+            .record_tx(TxSource::User, "good".into(), "{}".into(), "{}".into())
+            .unwrap();
+        let _bad = store
+            .record_tx(TxSource::User, "bad".into(), "{broken".into(), "{}".into())
+            .unwrap();
+        // 最新坏载荷被跳过，继续弹出较早的合法事务
+        let popped = store.pop_undo().unwrap().unwrap();
+        assert_eq!(popped.id, good.id);
+
+        // peek_tx 不翻转状态；mark_tx 后才生效
+        let tx2 = store
+            .record_tx(TxSource::User, "two".into(), "[]".into(), "[]".into())
+            .unwrap();
+        let (seq, peeked) = store.peek_tx(0).unwrap().unwrap();
+        assert_eq!(peeked.id, tx2.id);
+        assert_eq!(store.peek_tx(0).unwrap().unwrap().0, seq);
+        store.mark_tx(seq, true).unwrap();
+        assert!(store.peek_tx(0).unwrap().is_none());
     }
 }

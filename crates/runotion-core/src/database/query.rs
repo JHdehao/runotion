@@ -1,6 +1,6 @@
 //! 数据库查询执行器：Rollup 聚合、Formula 求值、FilterGroup 过滤、SortRule 排序与看板分组
 
-use super::formula::eval_formula;
+use super::formula::{FormulaAst, eval_formula_ast, parse_formula};
 use super::{
     ComputedRow, DatabaseQueryResult, DbProperty, DbRow, DbViewConfig, FilterCombinator, FilterGroup,
     FilterOp, FilterRule, PropertyType, PropertyValue, RollupAgg, RowGroup, SortDirection,
@@ -8,7 +8,7 @@ use super::{
 };
 use crate::id::Id;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 执行内存级数据库查询：补全系统属性 → Rollup → Formula → Filter → Sort → Group
 pub fn execute_database_query(
@@ -22,6 +22,7 @@ pub fn execute_database_query(
         .iter()
         .map(|p| (p.name.as_str(), p))
         .collect();
+    let (eval_order, formula_plans) = plan_formulas(properties);
 
     let mut computed: Vec<ComputedRow> = Vec::with_capacity(raw_rows.len());
 
@@ -67,16 +68,26 @@ pub fn execute_database_query(
             }
         }
 
-        // 3. Formula AST 求值
-        for prop in properties {
-            if prop.prop_type == PropertyType::Formula
-                && let Some(expr_src) = &prop.config.formula_expr
-            {
-                let val = eval_formula(expr_src, &prop_by_name, &values)
-                    .unwrap_or_else(|e| PropertyValue::Text {
-                        value: format!("#ERR: {e}"),
-                    });
-                values.insert(prop.id.clone(), val);
+        // 3. Formula AST 求值（按依赖拓扑序；AST 已按属性预解析，跨行复用）
+        for &idx in &eval_order {
+            let prop = &properties[idx];
+            match &formula_plans[&idx] {
+                FormulaPlan::Clear => {
+                    values.remove(&prop.id);
+                }
+                FormulaPlan::Error(msg) => {
+                    values.insert(
+                        prop.id.clone(),
+                        PropertyValue::Text { value: msg.clone() },
+                    );
+                }
+                FormulaPlan::Eval(ast) => {
+                    let val = eval_formula_ast(ast, &prop_by_name, &values)
+                        .unwrap_or_else(|e| PropertyValue::Text {
+                            value: format!("#ERR: {e}"),
+                        });
+                    values.insert(prop.id.clone(), val);
+                }
             }
         }
 
@@ -119,10 +130,15 @@ pub fn execute_database_query(
                     .values
                     .get(&rule.property_id)
                     .unwrap_or(&PropertyValue::Empty);
-                let ord = compare_values(va, vb);
-                let ord = match rule.direction {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
+                // 空值始终沉底：不参与降序反转，仅反转非空值之间的顺序
+                let ord = if va.is_empty() || vb.is_empty() {
+                    compare_values(va, vb)
+                } else {
+                    let base = compare_values(va, vb);
+                    match rule.direction {
+                        SortDirection::Asc => base,
+                        SortDirection::Desc => base.reverse(),
+                    }
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -143,6 +159,102 @@ pub fn execute_database_query(
         rows: computed,
         groups,
     }
+}
+
+enum FormulaPlan {
+    Clear,
+    Eval(FormulaAst),
+    Error(String),
+}
+
+/// 预解析所有 Formula 属性并做依赖拓扑排序；循环引用标记为 `#ERR` 而非静默读到旧值
+fn plan_formulas(properties: &[DbProperty]) -> (Vec<usize>, HashMap<usize, FormulaPlan>) {
+    let formula_indices: Vec<usize> = properties
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.prop_type == PropertyType::Formula)
+        .map(|(idx, _)| idx)
+        .collect();
+    let name_to_idx: HashMap<&str, usize> = formula_indices
+        .iter()
+        .map(|&idx| (properties[idx].name.as_str(), idx))
+        .collect();
+
+    let mut plans: HashMap<usize, FormulaPlan> = HashMap::new();
+    let mut deps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &idx in &formula_indices {
+        let prop = &properties[idx];
+        let src = prop
+            .config
+            .formula_expr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(src) = src else {
+            plans.insert(idx, FormulaPlan::Clear);
+            deps.insert(idx, Vec::new());
+            continue;
+        };
+        match parse_formula(src) {
+            Ok(ast) => {
+                let mut refs = HashSet::new();
+                for name in ast.referenced_props() {
+                    if let Some(&dep_idx) = name_to_idx.get(name.as_str()) {
+                        refs.insert(dep_idx);
+                    }
+                }
+                let mut dep_list: Vec<usize> = refs.into_iter().collect();
+                dep_list.sort_unstable();
+                deps.insert(idx, dep_list);
+                plans.insert(idx, FormulaPlan::Eval(ast));
+            }
+            Err(e) => {
+                deps.insert(idx, Vec::new());
+                plans.insert(idx, FormulaPlan::Error(format!("#ERR: {e}")));
+            }
+        }
+    }
+
+    let mut eval_order = Vec::with_capacity(formula_indices.len());
+    let mut resolved: HashSet<usize> = HashSet::new();
+    let mut remaining = formula_indices;
+    loop {
+        if remaining.is_empty() {
+            break;
+        }
+        let mut progress = false;
+        let mut next_remaining = Vec::new();
+        for idx in remaining {
+            let ready = match plans.get(&idx) {
+                Some(FormulaPlan::Clear | FormulaPlan::Error(_)) => true,
+                _ => deps
+                    .get(&idx)
+                    .is_none_or(|ds| ds.iter().all(|d| resolved.contains(d))),
+            };
+            if ready {
+                resolved.insert(idx);
+                eval_order.push(idx);
+                progress = true;
+            } else {
+                next_remaining.push(idx);
+            }
+        }
+        if next_remaining.is_empty() {
+            break;
+        }
+        if !progress {
+            for idx in next_remaining {
+                plans.insert(
+                    idx,
+                    FormulaPlan::Error("#ERR: formula cycle detected".to_string()),
+                );
+                eval_order.push(idx);
+            }
+            break;
+        }
+        remaining = next_remaining;
+    }
+    (eval_order, plans)
 }
 
 fn compute_rollup(
@@ -235,25 +347,62 @@ fn matches_filter_group(row: &ComputedRow, group: &FilterGroup) -> bool {
     }
 }
 
+fn parse_rule_number(raw: &str) -> Option<f64> {
+    raw.trim().parse::<f64>().ok()
+}
+
+fn parse_rule_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_lowercase().as_str() {
+        "true" | "yes" | "1" | "✓" | "checked" => Some(true),
+        "false" | "no" | "0" | "unchecked" | "" => Some(false),
+        _ => None,
+    }
+}
+
+fn numeric_eq(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+fn filter_value_equals(val: &PropertyValue, raw_target: &str) -> bool {
+    if matches!(val, PropertyValue::Checkbox { .. })
+        && let Some(expected) = parse_rule_bool(raw_target)
+    {
+        return val.as_bool() == expected;
+    }
+    if let (Some(a), Some(b)) = (val.as_number(), parse_rule_number(raw_target)) {
+        return numeric_eq(a, b);
+    }
+    val.display_text().to_lowercase() == raw_target.trim().to_lowercase()
+}
+
+fn filter_value_contains(val: &PropertyValue, raw_target: &str) -> bool {
+    if matches!(val, PropertyValue::Number { .. })
+        && let (Some(a), Some(b)) = (val.as_number(), parse_rule_number(raw_target))
+    {
+        return numeric_eq(a, b);
+    }
+    val.display_text()
+        .to_lowercase()
+        .contains(&raw_target.trim().to_lowercase())
+}
+
 fn matches_filter_rule(row: &ComputedRow, rule: &FilterRule) -> bool {
     let val = row
         .values
         .get(&rule.property_id)
         .unwrap_or(&PropertyValue::Empty);
-    let text_l = val.display_text().to_lowercase();
-    let target_l = rule.value.trim().to_lowercase();
     match rule.op {
-        FilterOp::Equals => text_l == target_l,
-        FilterOp::NotEquals => text_l != target_l,
-        FilterOp::Contains => text_l.contains(&target_l),
-        FilterOp::NotContains => !text_l.contains(&target_l),
+        FilterOp::Equals => filter_value_equals(val, &rule.value),
+        FilterOp::NotEquals => !filter_value_equals(val, &rule.value),
+        FilterOp::Contains => filter_value_contains(val, &rule.value),
+        FilterOp::NotContains => !filter_value_contains(val, &rule.value),
         FilterOp::IsEmpty => val.is_empty(),
         FilterOp::IsNotEmpty => !val.is_empty(),
-        FilterOp::GreaterThan => match (val.as_number(), rule.value.trim().parse::<f64>().ok()) {
+        FilterOp::GreaterThan => match (val.as_number(), parse_rule_number(&rule.value)) {
             (Some(a), Some(b)) => a > b,
             _ => val.display_text() > rule.value,
         },
-        FilterOp::LessThan => match (val.as_number(), rule.value.trim().parse::<f64>().ok()) {
+        FilterOp::LessThan => match (val.as_number(), parse_rule_number(&rule.value)) {
             (Some(a), Some(b)) => a < b,
             _ => val.display_text() < rule.value,
         },
@@ -267,13 +416,14 @@ fn build_groups(
     rows: &[ComputedRow],
     group_prop_id: Option<&Id>,
 ) -> Vec<RowGroup> {
-    let target_prop = group_prop_id
-        .and_then(|id| properties.iter().find(|p| &p.id == id))
-        .or_else(|| {
-            properties
-                .iter()
-                .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select))
-        });
+    // 仅当未显式指定分组属性时才自动回退到首个 Status/Select；
+    // 显式指定但属性已被删除时保持单一「全部」分组，避免静默按错误维度分组。
+    let target_prop = match group_prop_id {
+        Some(id) => properties.iter().find(|p| &p.id == id),
+        None => properties
+            .iter()
+            .find(|p| matches!(p.prop_type, PropertyType::Status | PropertyType::Select)),
+    };
 
     let Some(prop) = target_prop else {
         return vec![RowGroup {

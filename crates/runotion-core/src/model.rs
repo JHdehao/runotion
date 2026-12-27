@@ -2,9 +2,10 @@ use crate::id::Id;
 use serde::{Deserialize, Serialize};
 
 /// 统一节点类型：与 Notion 一致，数据库行本身也是完整页面
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PageKind {
+    #[default]
     Page,
     Database,
     Row,
@@ -41,9 +42,12 @@ pub enum FontFamily {
 
 /// 单页排版偏好（对齐 Notion 右上角 `•••` 面板）
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PageStyle {
     pub font: FontFamily,
+    #[serde(default)]
     pub small_text: bool,
+    #[serde(default)]
     pub full_width: bool,
 }
 
@@ -51,26 +55,50 @@ pub struct PageStyle {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PageCover {
-    Gradient { id: String },
-    Color { token: String },
-    File { file_id: Id, position_y: f32 },
+    Gradient {
+        #[serde(default)]
+        id: String,
+    },
+    Color {
+        #[serde(default)]
+        token: String,
+    },
+    File {
+        #[serde(default)]
+        file_id: Id,
+        #[serde(default)]
+        position_y: f32,
+    },
 }
 
 /// 页面/数据库/行核心记录
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
+    #[serde(default)]
     pub id: Id,
+    #[serde(default)]
     pub parent_id: Option<Id>,
+    #[serde(default)]
     pub kind: PageKind,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
     pub cover: Option<PageCover>,
+    #[serde(default)]
     pub style: PageStyle,
+    #[serde(default)]
     pub position: String,
+    #[serde(default)]
     pub is_favorite: bool,
+    #[serde(default)]
     pub trashed_at: Option<i64>,
+    #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
     pub hlc: String,
 }
 
@@ -83,18 +111,36 @@ pub enum InlineMark {
     Underline,
     Strike,
     Code,
-    Link { url: String },
-    Color { token: String },
-    BgColor { token: String },
+    Link {
+        #[serde(default)]
+        url: String,
+    },
+    Color {
+        #[serde(default)]
+        token: String,
+    },
+    BgColor {
+        #[serde(default)]
+        token: String,
+    },
 }
 
 /// `@` 提及胶囊目标（对应 `rune::TextEdit` 的 `PillStyle`）
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PillTarget {
-    Page { page_id: Id },
-    Date { iso: String },
-    AiRef { label: String },
+    Page {
+        #[serde(default)]
+        page_id: Id,
+    },
+    Date {
+        #[serde(default)]
+        iso: String,
+    },
+    AiRef {
+        #[serde(default)]
+        label: String,
+    },
 }
 
 /// 行内片段：普通带样式文本 或 嵌入式胶囊
@@ -102,12 +148,14 @@ pub enum PillTarget {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InlineSegment {
     Text {
+        #[serde(default)]
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         marks: Vec<InlineMark>,
     },
     Pill {
         target: PillTarget,
+        #[serde(default)]
         label: String,
     },
 }
@@ -154,58 +202,78 @@ impl RichText {
 }
 
 /// Notion 16+ 原生块类型
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BlockKind {
+    #[default]
     Paragraph,
     Heading {
+        #[serde(default)]
         level: u8,
     },
     BulletedList,
     NumberedList,
     Todo {
+        #[serde(default)]
         checked: bool,
     },
     Toggle {
+        #[serde(default)]
         collapsed: bool,
     },
     Quote,
     Callout {
+        #[serde(default)]
         icon: String,
+        #[serde(default)]
         color: String,
     },
     Divider,
     Code {
+        #[serde(default)]
         language: String,
     },
     Image {
+        #[serde(default)]
         file_id: Option<Id>,
+        #[serde(default)]
         url: Option<String>,
+        #[serde(default)]
         caption: String,
+        #[serde(default)]
         width_pct: u8,
     },
     File {
+        #[serde(default)]
         file_id: Option<Id>,
+        #[serde(default)]
         name: String,
     },
     SimpleTable {
+        #[serde(default)]
         has_header_row: bool,
+        #[serde(default)]
         rows: Vec<Vec<String>>,
     },
     Math {
+        #[serde(default)]
         expression: String,
     },
     Mermaid {
+        #[serde(default)]
         source: String,
     },
     SubPage {
+        #[serde(default)]
         target_page_id: Id,
     },
     InlineDatabase {
+        #[serde(default)]
         database_id: Id,
     },
     ColumnList,
     Column {
+        #[serde(default)]
         ratio: f32,
     },
     TableOfContents,
@@ -243,6 +311,9 @@ impl BlockKind {
             Self::Divider
                 | Self::Image { .. }
                 | Self::File { .. }
+                | Self::SimpleTable { .. }
+                | Self::Math { .. }
+                | Self::Mermaid { .. }
                 | Self::SubPage { .. }
                 | Self::InlineDatabase { .. }
                 | Self::ColumnList
@@ -255,14 +326,23 @@ impl BlockKind {
 /// 块实体（支持树形嵌套与分数排序）
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Block {
+    #[serde(default)]
     pub id: Id,
+    #[serde(default)]
     pub page_id: Id,
+    #[serde(default)]
     pub parent_block_id: Option<Id>,
+    #[serde(default)]
     pub kind: BlockKind,
+    #[serde(default)]
     pub content: RichText,
+    #[serde(default)]
     pub position: String,
+    #[serde(default)]
     pub created_at: i64,
+    #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
     pub hlc: String,
 }
 
@@ -358,4 +438,70 @@ pub struct AiMessageRecord {
     pub meta_json: String,
     pub tx_id: Option<Id>,
     pub created_at: i64,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_text_editable_excludes_special_content_kinds() {
+        for kind in [
+            BlockKind::Math {
+                expression: "x^2".into(),
+            },
+            BlockKind::Mermaid {
+                source: "graph TD".into(),
+            },
+            BlockKind::SimpleTable {
+                has_header_row: true,
+                rows: vec![vec!["a".into()]],
+            },
+            BlockKind::Image {
+                file_id: None,
+                url: None,
+                caption: String::new(),
+                width_pct: 100,
+            },
+            BlockKind::Divider,
+        ] {
+            assert!(!kind.is_text_editable(), "{kind:?} should not be inline-text editable");
+        }
+        for kind in [
+            BlockKind::Paragraph,
+            BlockKind::Heading { level: 2 },
+            BlockKind::Todo { checked: false },
+            BlockKind::Code {
+                language: "rust".into(),
+            },
+        ] {
+            assert!(kind.is_text_editable(), "{kind:?} should remain editable");
+        }
+    }
+
+    #[test]
+    fn persisted_json_tolerates_missing_new_fields() {
+        let style: PageStyle = serde_json::from_str("{}").unwrap();
+        assert_eq!(style, PageStyle::default());
+        let style_partial: PageStyle =
+            serde_json::from_str(r#"{"font":"serif"}"#).unwrap();
+        assert_eq!(style_partial.font, FontFamily::Serif);
+        assert!(!style_partial.full_width);
+
+        let page: Page = serde_json::from_str(r#"{"id":"p1"}"#).unwrap();
+        assert_eq!(page.id.as_str(), "p1");
+        assert_eq!(page.kind, PageKind::Page);
+        assert_eq!(page.style, PageStyle::default());
+
+        let block: Block = serde_json::from_str(
+            r#"{"id":"b1","page_id":"p1","kind":{"type":"math"},"content":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(block.kind, BlockKind::Math { ref expression } if expression.is_empty()));
+        assert!(matches!(block.kind, BlockKind::Math { .. }));
+
+        let image: BlockKind = serde_json::from_str(r#"{"type":"image"}"#).unwrap();
+        assert!(matches!(image, BlockKind::Image { width_pct: 0, .. }));
+    }
 }

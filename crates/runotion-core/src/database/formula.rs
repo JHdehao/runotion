@@ -3,7 +3,12 @@
 use super::{DbProperty, PropertyValue, format_timestamp_date, parse_iso_date_days};
 use crate::id::Id;
 use crate::error::{CoreError, CoreResult};
+use std::cmp::Ordering;
 use std::collections::HashMap;
+
+/// 解析器/求值器递归深度上限，防止恶意公式导致栈溢出
+const MAX_FORMULA_NESTING_DEPTH: usize = 128;
+const MAX_FORMULA_EVAL_DEPTH: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 enum FormulaVal {
@@ -60,6 +65,32 @@ impl FormulaVal {
             Self::Num(value) => PropertyValue::Number { value },
             Self::Str(value) => PropertyValue::Text { value },
         }
+    }
+}
+
+fn vals_eq(l: &FormulaVal, r: &FormulaVal) -> bool {
+    match (l, r) {
+        (FormulaVal::Num(a), FormulaVal::Num(b)) => {
+            (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+        }
+        (FormulaVal::Bool(a), FormulaVal::Bool(b)) => a == b,
+        (FormulaVal::Num(_), FormulaVal::Bool(_)) | (FormulaVal::Bool(_), FormulaVal::Num(_)) => {
+            (l.as_num() - r.as_num()).abs() <= 1e-9
+        }
+        (FormulaVal::Str(a), FormulaVal::Str(b)) => a == b,
+        (FormulaVal::Null, FormulaVal::Null) => true,
+        (FormulaVal::Null, FormulaVal::Str(s)) | (FormulaVal::Str(s), FormulaVal::Null) => s.is_empty(),
+        _ => l.as_str() == r.as_str(),
+    }
+}
+
+fn vals_cmp(l: &FormulaVal, r: &FormulaVal) -> Ordering {
+    match (l, r) {
+        (FormulaVal::Str(a), FormulaVal::Str(b)) => a.cmp(b),
+        _ => l
+            .as_num()
+            .partial_cmp(&r.as_num())
+            .unwrap_or(Ordering::Equal),
     }
 }
 
@@ -238,6 +269,7 @@ enum Expr {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -329,6 +361,17 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> CoreResult<Expr> {
+        self.depth += 1;
+        if self.depth > MAX_FORMULA_NESTING_DEPTH {
+            self.depth -= 1;
+            return Err(CoreError::InvalidInput("formula nesting too deep".into()));
+        }
+        let result = self.parse_unary_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> CoreResult<Expr> {
         if matches!(self.peek(), Some(Token::Minus | Token::Bang)) {
             let op = self.next().unwrap_or(Token::Minus);
             let expr = self.parse_unary()?;
@@ -394,10 +437,24 @@ fn eval_expr(
     props: &HashMap<&str, &DbProperty>,
     values: &HashMap<Id, PropertyValue>,
 ) -> CoreResult<FormulaVal> {
+    eval_expr_depth(expr, props, values, 0)
+}
+
+fn eval_expr_depth(
+    expr: &Expr,
+    props: &HashMap<&str, &DbProperty>,
+    values: &HashMap<Id, PropertyValue>,
+    depth: usize,
+) -> CoreResult<FormulaVal> {
+    if depth > MAX_FORMULA_EVAL_DEPTH {
+        return Err(CoreError::InvalidInput(
+            "formula expression too deep".into(),
+        ));
+    }
     match expr {
         Expr::Lit(v) => Ok(v.clone()),
         Expr::Unary { op, expr } => {
-            let v = eval_expr(expr, props, values)?;
+            let v = eval_expr_depth(expr, props, values, depth + 1)?;
             match op {
                 Token::Minus => Ok(FormulaVal::Num(-v.as_num())),
                 Token::Bang => Ok(FormulaVal::Bool(!v.as_bool())),
@@ -405,14 +462,14 @@ fn eval_expr(
             }
         }
         Expr::Binary { op, left, right } => {
-            let l = eval_expr(left, props, values)?;
+            let l = eval_expr_depth(left, props, values, depth + 1)?;
             match op {
                 Token::AndAnd => {
                     if !l.as_bool() {
                         return Ok(FormulaVal::Bool(false));
                     }
                     return Ok(FormulaVal::Bool(
-                        eval_expr(right, props, values)?.as_bool(),
+                        eval_expr_depth(right, props, values, depth + 1)?.as_bool(),
                     ));
                 }
                 Token::OrOr => {
@@ -420,12 +477,12 @@ fn eval_expr(
                         return Ok(FormulaVal::Bool(true));
                     }
                     return Ok(FormulaVal::Bool(
-                        eval_expr(right, props, values)?.as_bool(),
+                        eval_expr_depth(right, props, values, depth + 1)?.as_bool(),
                     ));
                 }
                 _ => {}
             }
-            let r = eval_expr(right, props, values)?;
+            let r = eval_expr_depth(right, props, values, depth + 1)?;
             match op {
                 Token::Plus => match (&l, &r) {
                     (FormulaVal::Str(_), _) | (_, FormulaVal::Str(_)) => {
@@ -451,16 +508,16 @@ fn eval_expr(
                         Ok(FormulaVal::Num(l.as_num() % denom))
                     }
                 }
-                Token::EqEq => Ok(FormulaVal::Bool(l.as_str() == r.as_str())),
-                Token::NotEq => Ok(FormulaVal::Bool(l.as_str() != r.as_str())),
-                Token::Lt => Ok(FormulaVal::Bool(l.as_num() < r.as_num())),
-                Token::Le => Ok(FormulaVal::Bool(l.as_num() <= r.as_num())),
-                Token::Gt => Ok(FormulaVal::Bool(l.as_num() > r.as_num())),
-                Token::Ge => Ok(FormulaVal::Bool(l.as_num() >= r.as_num())),
+                Token::EqEq => Ok(FormulaVal::Bool(vals_eq(&l, &r))),
+                Token::NotEq => Ok(FormulaVal::Bool(!vals_eq(&l, &r))),
+                Token::Lt => Ok(FormulaVal::Bool(vals_cmp(&l, &r) == Ordering::Less)),
+                Token::Le => Ok(FormulaVal::Bool(vals_cmp(&l, &r) != Ordering::Greater)),
+                Token::Gt => Ok(FormulaVal::Bool(vals_cmp(&l, &r) == Ordering::Greater)),
+                Token::Ge => Ok(FormulaVal::Bool(vals_cmp(&l, &r) != Ordering::Less)),
                 _ => Ok(FormulaVal::Null),
             }
         }
-        Expr::Call { name, args } => eval_call(name, args, props, values),
+        Expr::Call { name, args } => eval_call(name, args, props, values, depth + 1),
     }
 }
 
@@ -469,19 +526,30 @@ fn eval_call(
     args: &[Expr],
     props: &HashMap<&str, &DbProperty>,
     values: &HashMap<Id, PropertyValue>,
+    depth: usize,
 ) -> CoreResult<FormulaVal> {
+    if depth > MAX_FORMULA_EVAL_DEPTH {
+        return Err(CoreError::InvalidInput(
+            "formula expression too deep".into(),
+        ));
+    }
     let fname = name.to_ascii_lowercase();
     if fname == "if" {
         if args.len() != 3 {
             return Err(CoreError::InvalidInput("if() requires 3 args".into()));
         }
-        let cond = eval_expr(&args[0], props, values)?.as_bool();
-        return eval_expr(if cond { &args[1] } else { &args[2] }, props, values);
+        let cond = eval_expr_depth(&args[0], props, values, depth + 1)?.as_bool();
+        return eval_expr_depth(
+            if cond { &args[1] } else { &args[2] },
+            props,
+            values,
+            depth + 1,
+        );
     }
 
     let mut evaled = Vec::with_capacity(args.len());
     for a in args {
-        evaled.push(eval_expr(a, props, values)?);
+        evaled.push(eval_expr_depth(a, props, values, depth + 1)?);
     }
 
     match fname.as_str() {
@@ -569,21 +637,139 @@ fn eval_call(
     }
 }
 
+/// 预解析后的公式 AST（可按属性缓存后跨行复用，避免每行重复词法/语法分析）
+#[derive(Clone, Debug)]
+pub struct FormulaAst {
+    expr: Option<Expr>,
+}
+
+impl FormulaAst {
+    /// 提取公式中通过 `prop("名称")` 或裸标识符引用的属性名
+    pub fn referenced_props(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(expr) = &self.expr {
+            collect_prop_refs(expr, &mut out);
+        }
+        out
+    }
+}
+
+fn collect_prop_refs(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Lit(_) => {}
+        Expr::Unary { expr, .. } => collect_prop_refs(expr, out),
+        Expr::Binary { left, right, .. } => {
+            collect_prop_refs(left, out);
+            collect_prop_refs(right, out);
+        }
+        Expr::Call { name, args } => {
+            if name.eq_ignore_ascii_case("prop")
+                && let Some(Expr::Lit(FormulaVal::Str(col))) = args.first()
+            {
+                out.push(col.clone());
+            }
+            for arg in args {
+                collect_prop_refs(arg, out);
+            }
+        }
+    }
+}
+
+/// 解析公式源码为可复用 AST（空表达式返回空 AST，求值结果为 Empty）
+pub fn parse_formula(expr_src: &str) -> CoreResult<FormulaAst> {
+    let tokens = tokenize(expr_src)?;
+    if tokens.is_empty() {
+        return Ok(FormulaAst { expr: None });
+    }
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
+    let expr = parser.parse_or()?;
+    if parser.pos < parser.tokens.len() {
+        return Err(CoreError::InvalidInput("trailing tokens in formula".into()));
+    }
+    Ok(FormulaAst { expr: Some(expr) })
+}
+
+/// 对已解析 AST 求值
+pub fn eval_formula_ast(
+    ast: &FormulaAst,
+    props: &HashMap<&str, &DbProperty>,
+    values: &HashMap<Id, PropertyValue>,
+) -> CoreResult<PropertyValue> {
+    let Some(expr) = &ast.expr else {
+        return Ok(PropertyValue::Empty);
+    };
+    Ok(eval_expr(expr, props, values)?.into_property_value())
+}
+
 /// 解析并求值 Notion 风格公式
 pub fn eval_formula(
     expr_src: &str,
     props: &HashMap<&str, &DbProperty>,
     values: &HashMap<Id, PropertyValue>,
 ) -> CoreResult<PropertyValue> {
-    let tokens = tokenize(expr_src)?;
-    if tokens.is_empty() {
-        return Ok(PropertyValue::Empty);
+    let ast = parse_formula(expr_src)?;
+    eval_formula_ast(&ast, props, values)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn eval(src: &str) -> CoreResult<PropertyValue> {
+        let props: HashMap<&str, &DbProperty> = HashMap::new();
+        let values: HashMap<Id, PropertyValue> = HashMap::new();
+        eval_formula(src, &props, &values)
     }
-    let mut parser = Parser { tokens, pos: 0 };
-    let ast = parser.parse_or()?;
-    if parser.pos < parser.tokens.len() {
-        return Err(CoreError::InvalidInput("trailing tokens in formula".into()));
+
+    #[test]
+    fn numeric_equality_and_string_ordering_are_exact() {
+        assert_eq!(
+            eval("1.001 == 1.004").unwrap(),
+            PropertyValue::Checkbox { value: false }
+        );
+        assert_eq!(
+            eval("0 == 0.001").unwrap(),
+            PropertyValue::Checkbox { value: false }
+        );
+        assert_eq!(
+            eval("0.1 + 0.2 == 0.3").unwrap(),
+            PropertyValue::Checkbox { value: true }
+        );
+        assert_eq!(
+            eval("1 == 1.0").unwrap(),
+            PropertyValue::Checkbox { value: true }
+        );
+        assert_eq!(
+            eval("1.005 != 1.004").unwrap(),
+            PropertyValue::Checkbox { value: true }
+        );
+        assert_eq!(
+            eval("\"abc\" == \"abd\"").unwrap(),
+            PropertyValue::Checkbox { value: false }
+        );
+        assert_eq!(
+            eval("\"abc\" < \"abd\"").unwrap(),
+            PropertyValue::Checkbox { value: true }
+        );
+        assert_eq!(
+            eval("\"abd\" <= \"abc\"").unwrap(),
+            PropertyValue::Checkbox { value: false }
+        );
     }
-    Ok(eval_expr(&ast, props, values)?.into_property_value())
+
+    #[test]
+    fn deep_nesting_returns_error_instead_of_overflowing_stack() {
+        let nested = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
+        assert!(matches!(eval(&nested), Err(CoreError::InvalidInput(_))));
+        let unary = format!("{}1", "-".repeat(2000));
+        assert!(matches!(eval(&unary), Err(CoreError::InvalidInput(_))));
+        let chain = (0..2000).map(|i| format!("1+{}", i + 1)).collect::<String>();
+        assert!(matches!(eval(&chain), Err(CoreError::InvalidInput(_))));
+    }
 }
 
