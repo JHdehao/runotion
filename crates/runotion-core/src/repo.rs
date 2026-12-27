@@ -205,6 +205,8 @@ impl SqliteStore {
                     UNION ALL SELECT hlc FROM db_properties \
                     UNION ALL SELECT hlc FROM db_views \
                     UNION ALL SELECT hlc FROM row_values \
+                    UNION ALL SELECT hlc FROM deferred_sync_ops \
+                    UNION ALL SELECT hlc FROM sync_tombstones \
                  )",
                 [],
                 |r| r.get(0),

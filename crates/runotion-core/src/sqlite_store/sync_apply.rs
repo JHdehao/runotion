@@ -11,7 +11,10 @@
 use super::fts_search::{
     delete_block_fts_by_block, delete_page_fts, rebuild_page_fts, refresh_block_fts,
 };
-use super::{descendant_block_ids, insert_block_row, page_trashed};
+use super::{
+    descendant_block_ids, insert_block_row, page_trashed, record_sync_tombstone,
+    sync_tombstone_hlc,
+};
 use crate::database::{DbProperty, DbView};
 use crate::error::{CoreError, CoreResult};
 use crate::id::Id;
@@ -22,6 +25,33 @@ pub(super) enum ApplyOutcome {
     Applied,
     Skipped,
     Deferred,
+}
+
+fn ensure_payload_identity(entity: &str, expected: &Id, actual: &Id) -> CoreResult<()> {
+    if expected != actual {
+        return Err(CoreError::InvalidInput(format!(
+            "{entity} payload id {actual} does not match op entity_id {expected}"
+        )));
+    }
+    Ok(())
+}
+
+fn entity_hlc_is_newer_or_equal(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    existing_hlc: Option<String>,
+    op_hlc: &str,
+) -> CoreResult<bool> {
+    let tombstone_hlc = sync_tombstone_hlc(conn, entity_type, entity_id)?;
+    Ok(existing_hlc
+        .iter()
+        .chain(tombstone_hlc.iter())
+        .any(|hlc| hlc.as_str() >= op_hlc))
+}
+
+fn is_poison_error(err: &CoreError) -> bool {
+    matches!(err, CoreError::Serialization(_) | CoreError::InvalidInput(_))
 }
 
 fn page_exists(conn: &Connection, page_id: &str) -> CoreResult<bool> {
@@ -131,7 +161,7 @@ pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<Ap
             |r| r.get(0),
         )
         .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
+    if entity_hlc_is_newer_or_equal(conn, "page", op.entity_id.as_str(), existing_hlc, &op.hlc)? {
         return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
@@ -141,10 +171,12 @@ pub(super) fn apply_remote_page(conn: &Connection, op: &SyncOp) -> CoreResult<Ap
                 "DELETE FROM pages WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
+            record_sync_tombstone(conn, "page", &op.entity_id, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let page: Page = serde_json::from_str(&op.payload_json)?;
+            ensure_payload_identity("page", &op.entity_id, &page.id)?;
             let cover_json = match &page.cover {
                 Some(c) => Some(serde_json::to_string(c)?),
                 None => None,
@@ -207,7 +239,7 @@ pub(super) fn apply_remote_block(conn: &Connection, op: &SyncOp) -> CoreResult<A
             |r| r.get(0),
         )
         .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
+    if entity_hlc_is_newer_or_equal(conn, "block", op.entity_id.as_str(), existing_hlc, &op.hlc)? {
         return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
@@ -217,15 +249,18 @@ pub(super) fn apply_remote_block(conn: &Connection, op: &SyncOp) -> CoreResult<A
             let ids = descendant_block_ids(conn, &op.entity_id)?;
             for bid in &ids {
                 delete_block_fts_by_block(conn, bid)?;
+                record_sync_tombstone(conn, "block", bid, &op.hlc)?;
             }
             conn.execute(
                 "DELETE FROM blocks WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
+            record_sync_tombstone(conn, "block", &op.entity_id, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let block: Block = serde_json::from_str(&op.payload_json)?;
+            ensure_payload_identity("block", &op.entity_id, &block.id)?;
             if !page_exists(conn, block.page_id.as_str())? {
                 // 所属页面尚未到达：暂缓而非丢弃，避免永久丢失该块
                 return Ok(ApplyOutcome::Deferred);
@@ -258,7 +293,13 @@ pub(super) fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreRe
             |r| r.get(0),
         )
         .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
+    if entity_hlc_is_newer_or_equal(
+        conn,
+        "db_property",
+        op.entity_id.as_str(),
+        existing_hlc,
+        &op.hlc,
+    )? {
         return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
@@ -267,10 +308,12 @@ pub(super) fn apply_remote_db_property(conn: &Connection, op: &SyncOp) -> CoreRe
                 "DELETE FROM db_properties WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
+            record_sync_tombstone(conn, "db_property", &op.entity_id, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let prop: DbProperty = serde_json::from_str(&op.payload_json)?;
+            ensure_payload_identity("db_property", &op.entity_id, &prop.id)?;
             if !page_exists(conn, prop.database_id.as_str())? {
                 return Ok(ApplyOutcome::Deferred);
             }
@@ -312,7 +355,13 @@ pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult
             |r| r.get(0),
         )
         .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
+    if entity_hlc_is_newer_or_equal(
+        conn,
+        "db_view",
+        op.entity_id.as_str(),
+        existing_hlc,
+        &op.hlc,
+    )? {
         return Ok(ApplyOutcome::Skipped);
     }
     match op.op_kind {
@@ -321,10 +370,12 @@ pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult
                 "DELETE FROM db_views WHERE id = ?1",
                 params![op.entity_id.as_str()],
             )?;
+            record_sync_tombstone(conn, "db_view", &op.entity_id, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
         }
         SyncOpKind::Upsert => {
             let view: DbView = serde_json::from_str(&op.payload_json)?;
+            ensure_payload_identity("db_view", &op.entity_id, &view.id)?;
             if !page_exists(conn, view.database_id.as_str())? {
                 return Ok(ApplyOutcome::Deferred);
             }
@@ -353,24 +404,51 @@ pub(super) fn apply_remote_db_view(conn: &Connection, op: &SyncOp) -> CoreResult
 
 pub(super) fn apply_remote_row_value(conn: &Connection, op: &SyncOp) -> CoreResult<ApplyOutcome> {
     let v: serde_json::Value = serde_json::from_str(&op.payload_json)?;
-    let Some(row_id) = v.get("row_id").and_then(|x| x.as_str()) else {
-        return Ok(ApplyOutcome::Skipped);
+    let payload_row_id = v.get("row_id").and_then(|x| x.as_str());
+    let payload_prop_id = v.get("property_id").and_then(|x| x.as_str());
+    let (row_id, prop_id) = match (payload_row_id, payload_prop_id) {
+        (Some(row_id), Some(prop_id)) => (row_id.to_string(), prop_id.to_string()),
+        _ if op.op_kind == SyncOpKind::Delete => {
+            let Some((row_id, prop_id)) = op.entity_id.as_str().split_once(':') else {
+                return Ok(ApplyOutcome::Skipped);
+            };
+            (row_id.to_string(), prop_id.to_string())
+        }
+        _ => return Ok(ApplyOutcome::Skipped),
     };
-    let Some(prop_id) = v.get("property_id").and_then(|x| x.as_str()) else {
-        return Ok(ApplyOutcome::Skipped);
-    };
+    let expected_entity_id = format!("{row_id}:{prop_id}");
+    if expected_entity_id != op.entity_id.as_str() {
+        return Err(CoreError::InvalidInput(format!(
+            "row_value payload id {expected_entity_id} does not match op entity_id {}",
+            op.entity_id
+        )));
+    }
     let existing_hlc: Option<String> = conn
         .query_row(
             "SELECT hlc FROM row_values WHERE row_id = ?1 AND property_id = ?2",
-            params![row_id, prop_id],
+            params![row_id.as_str(), prop_id.as_str()],
             |r| r.get(0),
         )
         .optional()?;
-    if existing_hlc.as_deref().is_some_and(|h| h >= op.hlc.as_str()) {
+    if entity_hlc_is_newer_or_equal(
+        conn,
+        "row_value",
+        op.entity_id.as_str(),
+        existing_hlc,
+        &op.hlc,
+    )? {
         return Ok(ApplyOutcome::Skipped);
     }
+    if op.op_kind == SyncOpKind::Delete {
+        conn.execute(
+            "DELETE FROM row_values WHERE row_id = ?1 AND property_id = ?2",
+            params![row_id.as_str(), prop_id.as_str()],
+        )?;
+        record_sync_tombstone(conn, "row_value", &op.entity_id, &op.hlc)?;
+        return Ok(ApplyOutcome::Applied);
+    }
     // 行页面或属性尚未到达时先暂缓，避免外键约束失败阻断整批同步
-    if !page_exists(conn, row_id)? || !db_property_exists(conn, prop_id)? {
+    if !page_exists(conn, &row_id)? || !db_property_exists(conn, &prop_id)? {
         return Ok(ApplyOutcome::Deferred);
     }
     let val_json = serde_json::to_string(v.get("value").unwrap_or(&serde_json::Value::Null))?;
@@ -383,7 +461,7 @@ pub(super) fn apply_remote_row_value(conn: &Connection, op: &SyncOp) -> CoreResu
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT(row_id, property_id) DO UPDATE SET \
          value_json = excluded.value_json, updated_at = excluded.updated_at, hlc = excluded.hlc",
-        params![row_id, prop_id, val_json, updated_at, op.hlc],
+        params![row_id.as_str(), prop_id.as_str(), val_json, updated_at, op.hlc],
     )?;
     Ok(ApplyOutcome::Applied)
 }
@@ -505,6 +583,9 @@ pub(super) fn apply_or_defer_op(tx: &mut Transaction<'_>, op: &SyncOp) -> CoreRe
         }
         Err(e) => {
             drop(sp);
+            if !is_poison_error(&e) {
+                return Err(e);
+            }
             eprintln!(
                 "runotion-sync: 跳过无法应用的远端操作 {} ({}): {e}",
                 op.id, op.entity_type
@@ -545,6 +626,9 @@ pub(super) fn retry_deferred_ops(tx: &mut Transaction<'_>) -> CoreResult<()> {
                 }
                 Err(e) => {
                     drop(sp);
+                    if !is_poison_error(&e) {
+                        return Err(e);
+                    }
                     eprintln!(
                         "runotion-sync: 丢弃无法应用的暂缓操作 {} ({}): {e}",
                         op.id, op.entity_type

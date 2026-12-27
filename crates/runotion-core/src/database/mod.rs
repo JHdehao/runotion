@@ -834,6 +834,54 @@ mod tests {
     }
 
     #[test]
+    fn rollup_targeting_formula_property_is_explicitly_rejected() {
+        let p_rel = dummy_prop("子项", PropertyType::Relation, PropertyConfig::default());
+        let p_target_formula = dummy_prop("子公式", PropertyType::Formula, PropertyConfig::default());
+        let p_rollup = dummy_prop(
+            "汇总",
+            PropertyType::Rollup,
+            PropertyConfig {
+                rollup_relation_prop_id: Some(p_rel.id.clone()),
+                rollup_target_prop_id: Some(p_target_formula.id.clone()),
+                rollup_agg: Some(RollupAgg::Sum),
+                ..Default::default()
+            },
+        );
+        let sub = DbRow {
+            page: dummy_page("子行"),
+            values: [(p_target_formula.id.clone(), PropertyValue::Number { value: 9.0 })]
+                .into_iter()
+                .collect(),
+        };
+        let related: HashMap<Id, DbRow> = [(sub.page.id.clone(), sub.clone())].into_iter().collect();
+        let row = DbRow {
+            page: dummy_page("主行"),
+            values: [(
+                p_rel.id.clone(),
+                PropertyValue::Relation {
+                    row_ids: vec![sub.page.id.clone()],
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let props = vec![p_rel, p_target_formula, p_rollup.clone()];
+        let res = execute_database_query(
+            &props,
+            &[row],
+            &related,
+            &DbViewConfig::default(),
+            None,
+        );
+        assert_eq!(
+            res.rows[0].values.get(&p_rollup.id),
+            Some(&PropertyValue::Text {
+                value: "#ERR: rollup target cannot be a computed property".into()
+            })
+        );
+    }
+
+    #[test]
     fn iso_dates_reject_impossible_calendar_days() {
         assert!(parse_iso_ymd("2026-02-31").is_none());
         assert!(parse_iso_ymd("2026-04-31").is_none());

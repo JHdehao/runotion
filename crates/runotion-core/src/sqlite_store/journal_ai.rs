@@ -55,36 +55,45 @@ fn peek_tx_conn(conn: &rusqlite::Connection, undone_from: i64) -> CoreResult<Opt
         "SELECT seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at \
          FROM tx_journal WHERE undone = 0 ORDER BY seq DESC LIMIT 1"
     };
-    let raw = conn
-        .query_row(select_sql, [], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })
-        .optional()?;
-    let Some((seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at)) =
-        raw
-    else {
-        return Ok(None);
-    };
-    let source: TxSource = serde_json::from_str(&source_json).unwrap_or(TxSource::User);
-    Ok(Some((
-        seq,
-        TxRecord {
+    loop {
+        let raw = conn
+            .query_row(select_sql, [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .optional()?;
+        let Some((seq, id, source_json, summary, undo_payload_json, redo_payload_json, created_at)) =
+            raw
+        else {
+            return Ok(None);
+        };
+        let source: TxSource = serde_json::from_str(&source_json).unwrap_or(TxSource::User);
+        let record = TxRecord {
             id: Id::from_raw(id),
             source,
             summary,
             undo_payload_json,
             redo_payload_json,
             created_at,
-        },
-    )))
+        };
+        let payload = if undone_from == 1 {
+            &record.redo_payload_json
+        } else {
+            &record.undo_payload_json
+        };
+        if payload_is_applicable(payload) {
+            return Ok(Some((seq, record)));
+        }
+        // 坏载荷直接删除，既不阻塞后续撤销/重做，也不污染历史列表或被反向入栈
+        conn.execute("DELETE FROM tx_journal WHERE seq = ?1", params![seq])?;
+    }
 }
 
 impl SqliteStore {
@@ -188,31 +197,17 @@ impl SqliteStore {
     pub(super) fn pop_tx(&self, undone_from: i64) -> CoreResult<Option<TxRecord>> {
         let conn = self.lock_conn()?;
         let tx = conn.unchecked_transaction()?;
-        loop {
-            let Some((seq, record)) = peek_tx_conn(&tx, undone_from)? else {
-                tx.commit()?;
-                return Ok(None);
-            };
-            let payload = if undone_from == 1 {
-                &record.redo_payload_json
-            } else {
-                &record.undo_payload_json
-            };
-            let next_undone = if undone_from == 1 { 0_i64 } else { 1_i64 };
-            // 坏载荷直接跳过（不入栈但仍推进状态），避免卡死后续历史且不声称已生效
-            if payload_is_applicable(payload) {
-                tx.execute(
-                    "UPDATE tx_journal SET undone = ?1 WHERE seq = ?2",
-                    params![next_undone, seq],
-                )?;
-                tx.commit()?;
-                return Ok(Some(record));
-            }
-            tx.execute(
-                "UPDATE tx_journal SET undone = ?1 WHERE seq = ?2",
-                params![next_undone, seq],
-            )?;
-        }
+        let Some((seq, record)) = peek_tx_conn(&tx, undone_from)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let next_undone = if undone_from == 1 { 0_i64 } else { 1_i64 };
+        tx.execute(
+            "UPDATE tx_journal SET undone = ?1 WHERE seq = ?2",
+            params![next_undone, seq],
+        )?;
+        tx.commit()?;
+        Ok(Some(record))
     }
     pub(super) fn upsert_ai_thread_impl(&self, thread: &AiThread) -> CoreResult<AiThread> {
         let conn = self.lock_conn()?;
@@ -431,12 +426,63 @@ mod tests {
 
         // peek_tx 不翻转状态；mark_tx 后才生效
         let tx2 = store
-            .record_tx(TxSource::User, "two".into(), "[]".into(), "[]".into())
+            .record_tx(TxSource::User, "two".into(), "{}".into(), "{}".into())
             .unwrap();
         let (seq, peeked) = store.peek_tx(0).unwrap().unwrap();
         assert_eq!(peeked.id, tx2.id);
         assert_eq!(store.peek_tx(0).unwrap().unwrap().0, seq);
         store.mark_tx(seq, true).unwrap();
         assert!(store.peek_tx(0).unwrap().is_none());
+    }
+
+    #[test]
+    fn peek_tx_skips_and_deletes_inapplicable_rows_without_flipping() {
+        let store = SqliteStore::open_in_memory("tx-peek-corrupt").unwrap();
+        let good = store
+            .record_tx(TxSource::User, "good".into(), "{}".into(), "{}".into())
+            .unwrap();
+        let bad_undo = store
+            .record_tx(TxSource::User, "bad-undo".into(), "{broken".into(), "{}".into())
+            .unwrap();
+        let (_, peeked) = store.peek_tx(0).unwrap().unwrap();
+        assert_eq!(peeked.id, good.id);
+        let bad_undo_left: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tx_journal WHERE id = ?1",
+                params![bad_undo.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_undo_left, 0);
+
+        let bad_redo = store
+            .record_tx(TxSource::User, "bad-redo".into(), "{}".into(), "{broken".into())
+            .unwrap();
+        let seq: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT seq FROM tx_journal WHERE id = ?1",
+                params![bad_redo.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store.mark_tx(seq, true).unwrap();
+        assert!(store.peek_tx(1).unwrap().is_none());
+        let bad_redo_left: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM tx_journal WHERE id = ?1",
+                params![bad_redo.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_redo_left, 0);
     }
 }

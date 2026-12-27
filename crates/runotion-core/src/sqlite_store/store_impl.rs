@@ -214,10 +214,13 @@ impl Store for SqliteStore {
 
     fn upsert_block(&self, block: &Block) -> CoreResult<Block> {
         let conn = self.lock_conn()?;
+        let mut out = block.clone();
+        out.updated_at = now_ms();
+        out.hlc = self.next_hlc()?;
         let tx = conn.unchecked_transaction()?;
-        write_block(&tx, block)?;
+        write_block(&tx, &out)?;
         tx.commit()?;
-        Ok(block.clone())
+        Ok(out)
     }
 
     fn create_block(
@@ -323,7 +326,10 @@ impl Store for SqliteStore {
             insert_page_fts(&tx, page_id, &page.title)?;
         }
         for block in ordered {
-            write_block(&tx, block)?;
+            let mut refreshed = block.clone();
+            refreshed.updated_at = ts;
+            refreshed.hlc = self.next_hlc()?;
+            write_block(&tx, &refreshed)?;
         }
         tx.execute(
             "UPDATE pages SET updated_at = ?1, hlc = ?2 WHERE id = ?3",

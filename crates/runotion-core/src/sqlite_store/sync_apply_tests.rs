@@ -330,6 +330,20 @@ use crate::repo::{CreatePageInput, SqliteStore, Store};
         assert!(dst.apply_remote_sync_op(&del_op).unwrap());
         assert!(dst.list_blocks(&page.id).unwrap().is_empty());
         assert!(dst.search("幽灵", 10).unwrap().is_empty());
+
+        // 已删除子孙块的迟到旧 Upsert 不得复活
+        let stale_child = SyncOp {
+            id: Id::new(),
+            entity_type: "block".into(),
+            entity_id: child.id.clone(),
+            op_kind: SyncOpKind::Upsert,
+            payload_json: child_op.payload_json.clone(),
+            hlc: child_op.hlc.clone(),
+            created_at: 0,
+            synced: false,
+        };
+        assert!(!dst.apply_remote_sync_op(&stale_child).unwrap());
+        assert!(dst.list_blocks(&page.id).unwrap().is_empty());
     }
 
     #[test]
@@ -366,4 +380,195 @@ use crate::repo::{CreatePageInput, SqliteStore, Store};
         assert!(!dst.apply_remote_sync_op(&mk_op(&b, &a, "0000000000000002-00000000-c")).unwrap());
         assert!(dst.get_page(&a).is_err());
         assert!(dst.get_page(&b).is_err());
+    }
+
+    #[test]
+    fn remote_upsert_payload_id_must_match_op_entity() {
+        let dst = SqliteStore::open_in_memory("dst-id-mismatch").unwrap();
+        let target = Id::from_raw("target-page");
+        let other = Id::from_raw("other-page");
+        let payload = Page {
+            id: other.clone(),
+            parent_id: None,
+            kind: PageKind::Page,
+            title: "冒名页".into(),
+            icon: None,
+            cover: None,
+            style: PageStyle::default(),
+            position: "a0".into(),
+            is_favorite: false,
+            trashed_at: None,
+            created_at: 0,
+            updated_at: 0,
+            hlc: "ffffffffffffffff-00000000-id".into(),
+        };
+        let op = SyncOp {
+            id: Id::new(),
+            entity_type: "page".into(),
+            entity_id: target.clone(),
+            op_kind: SyncOpKind::Upsert,
+            payload_json: serde_json::to_string(&payload).unwrap(),
+            hlc: "ffffffffffffffff-00000000-id".into(),
+            created_at: 0,
+            synced: false,
+        };
+        assert!(!dst.apply_remote_sync_op(&op).unwrap());
+        assert!(dst.get_page(&target).is_err());
+        assert!(dst.get_page(&other).is_err());
+        let recorded: i64 = dst
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sync_ops WHERE id = ?1",
+                rusqlite::params![op.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, 1);
+    }
+
+    #[test]
+    fn delete_tombstone_blocks_stale_upsert_resurrection() {
+        let src = SqliteStore::open_in_memory("src-tombstone").unwrap();
+        let page = src.create_page(page_input("待删页")).unwrap();
+        let ops = src.list_sync_ops_since("", 100).unwrap();
+        let page_op = ops
+            .iter()
+            .find(|o| o.entity_type == "page" && o.entity_id == page.id)
+            .unwrap()
+            .clone();
+        src.purge_page(&page.id).unwrap();
+        let ops_after = src.list_sync_ops_since(&page_op.hlc, 100).unwrap();
+        let delete_op = ops_after
+            .iter()
+            .find(|o| {
+                o.entity_type == "page"
+                    && o.entity_id == page.id
+                    && o.op_kind == SyncOpKind::Delete
+            })
+            .unwrap()
+            .clone();
+
+        let dst = SqliteStore::open_in_memory("dst-tombstone").unwrap();
+        assert!(dst.apply_remote_sync_op(&delete_op).unwrap());
+        let stale_upsert = SyncOp {
+            id: Id::new(),
+            entity_type: "page".into(),
+            entity_id: page.id.clone(),
+            op_kind: SyncOpKind::Upsert,
+            payload_json: page_op.payload_json.clone(),
+            hlc: page_op.hlc.clone(),
+            created_at: 0,
+            synced: false,
+        };
+        assert!(!dst.apply_remote_sync_op(&stale_upsert).unwrap());
+        assert!(matches!(
+            dst.get_page(&page.id),
+            Err(CoreError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn transient_database_error_is_propagated_not_poisoned() {
+        let store = SqliteStore::open_in_memory("transient-err").unwrap();
+        let page_id = Id::from_raw("transient-page");
+        let payload = Page {
+            id: page_id.clone(),
+            parent_id: None,
+            kind: PageKind::Page,
+            title: "瞬时错误页".into(),
+            icon: None,
+            cover: None,
+            style: PageStyle::default(),
+            position: "a0".into(),
+            is_favorite: false,
+            trashed_at: None,
+            created_at: 0,
+            updated_at: 0,
+            hlc: "ffffffffffffffff-00000000-err".into(),
+        };
+        let op = SyncOp {
+            id: Id::new(),
+            entity_type: "page".into(),
+            entity_id: page_id,
+            op_kind: SyncOpKind::Upsert,
+            payload_json: serde_json::to_string(&payload).unwrap(),
+            hlc: "ffffffffffffffff-00000000-err".into(),
+            created_at: 0,
+            synced: false,
+        };
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE sync_tombstones", [])
+            .unwrap();
+        let err = store.apply_remote_sync_op(&op).unwrap_err();
+        assert!(matches!(err, CoreError::Database(_)));
+        let recorded: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sync_ops WHERE id = ?1",
+                rusqlite::params![op.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, 0);
+    }
+
+    #[test]
+    fn block_writes_stamp_fresh_hlc_and_payload() {
+        let store = SqliteStore::open_in_memory("block-hlc").unwrap();
+        let page = store.create_page(page_input("块时钟")).unwrap();
+        let mut block = Block {
+            id: Id::new(),
+            page_id: page.id.clone(),
+            parent_block_id: None,
+            kind: BlockKind::Paragraph,
+            content: RichText::from_plain("v1"),
+            position: "a0".into(),
+            created_at: 1,
+            updated_at: 0,
+            hlc: "0".into(),
+        };
+        let first = store.upsert_block(&block).unwrap();
+        assert_ne!(first.hlc, "0");
+        assert!(first.updated_at > 0);
+
+        block.hlc = "0".into();
+        block.updated_at = 0;
+        block.content = RichText::from_plain("v2");
+        let second = store.upsert_block(&block).unwrap();
+        assert_ne!(second.hlc, "0");
+        assert_ne!(second.hlc, first.hlc);
+
+        let mut snapshot = second.clone();
+        snapshot.hlc = "0".into();
+        snapshot.updated_at = 0;
+        snapshot.content = RichText::from_plain("v3");
+        store
+            .replace_page_blocks(&page.id, &[snapshot])
+            .unwrap();
+        let stored = store.list_blocks(&page.id).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_ne!(stored[0].hlc, "0");
+        assert!(stored[0].hlc > second.hlc);
+        assert!(stored[0].updated_at > 0);
+
+        let ops = store.list_sync_ops_since(&first.hlc, 100).unwrap();
+        let last_op = ops
+            .iter()
+            .rev()
+            .find(|o| {
+                o.entity_type == "block"
+                    && o.entity_id == block.id
+                    && o.op_kind == SyncOpKind::Upsert
+            })
+            .unwrap();
+        let payload: Block = serde_json::from_str(&last_op.payload_json).unwrap();
+        assert_eq!(payload.hlc, stored[0].hlc);
+        assert_eq!(last_op.hlc, stored[0].hlc);
     }

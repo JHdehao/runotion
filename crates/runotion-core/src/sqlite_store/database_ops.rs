@@ -6,7 +6,7 @@ use crate::database::{
     AiAutofillConfig, DatabaseQueryResult, DbProperty, DbRow, DbView, DbViewConfig, DbViewType,
     PropertyConfig, PropertyType, PropertyValue, SelectOption, execute_database_query,
 };
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::id::{Id, now_ms, position};
 use crate::model::{Page, PageKind, PageStyle, SyncOpKind};
 use crate::repo::{CreatePageInput, SqliteStore};
@@ -599,6 +599,32 @@ impl SqliteStore {
         let (properties, raw_rows, related_rows) = {
             let conn = self.lock_conn()?;
             let properties = list_db_properties_conn(&conn, database_id)?;
+            for prop in &properties {
+                if prop.prop_type != PropertyType::Rollup {
+                    continue;
+                }
+                let Some(target_id) = &prop.config.rollup_target_prop_id else {
+                    continue;
+                };
+                let target_type: Option<String> = conn
+                    .query_row(
+                        "SELECT prop_type FROM db_properties WHERE id = ?1",
+                        params![target_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(raw_type) = target_type
+                    && matches!(
+                        PropertyType::parse(&raw_type),
+                        Some(PropertyType::Formula | PropertyType::Rollup)
+                    )
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "rollup {} cannot target computed property {} ({raw_type})",
+                        prop.id, target_id
+                    )));
+                }
+            }
             let raw_rows = list_db_rows_conn(&conn, database_id)?;
 
             // 仅加载 Relation 实际引用的目标行，避免每个 Relation 全量读取目标库（且去重）

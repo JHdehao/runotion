@@ -63,7 +63,7 @@ pub fn execute_database_query(
         // 2. Rollup 聚合计算
         for prop in properties {
             if prop.prop_type == PropertyType::Rollup {
-                let val = compute_rollup(prop, &values, related_rows_by_id);
+                let val = compute_rollup(prop, properties, &values, related_rows_by_id);
                 values.insert(prop.id.clone(), val);
             }
         }
@@ -259,6 +259,7 @@ fn plan_formulas(properties: &[DbProperty]) -> (Vec<usize>, HashMap<usize, Formu
 
 fn compute_rollup(
     prop: &DbProperty,
+    properties: &[DbProperty],
     row_values: &HashMap<Id, PropertyValue>,
     related_rows: &HashMap<Id, DbRow>,
 ) -> PropertyValue {
@@ -278,6 +279,15 @@ fn compute_rollup(
     let Some(target_prop_id) = &prop.config.rollup_target_prop_id else {
         return PropertyValue::Empty;
     };
+    // `related_rows` 只带原始存储值；若目标列是 Formula/Rollup 等计算列，
+    // 聚合会静默读到缺失或过期的值，必须显式拒绝。
+    if properties.iter().any(|p| {
+        &p.id == target_prop_id && matches!(p.prop_type, PropertyType::Formula | PropertyType::Rollup)
+    }) {
+        return PropertyValue::Text {
+            value: "#ERR: rollup target cannot be a computed property".to_string(),
+        };
+    }
     let target_vals: Vec<&PropertyValue> = linked_ids
         .iter()
         .filter_map(|rid| related_rows.get(rid))

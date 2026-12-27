@@ -202,6 +202,36 @@ pub(super) fn page_trashed(conn: &Connection, page_id: &Id) -> CoreResult<Option
     Ok(trashed_at.map(|value| value.is_some()))
 }
 
+pub(super) fn record_sync_tombstone(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &Id,
+    hlc: &str,
+) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO sync_tombstones (entity_type, entity_id, hlc) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET \
+         hlc = CASE WHEN excluded.hlc > sync_tombstones.hlc THEN excluded.hlc ELSE sync_tombstones.hlc END",
+        params![entity_type, entity_id.as_str(), hlc],
+    )?;
+    Ok(())
+}
+
+pub(super) fn sync_tombstone_hlc(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+) -> CoreResult<Option<String>> {
+    let hlc: Option<String> = conn
+        .query_row(
+            "SELECT hlc FROM sync_tombstones WHERE entity_type = ?1 AND entity_id = ?2",
+            params![entity_type, entity_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(hlc)
+}
+
 pub(super) fn insert_sync_op(
     conn: &Connection,
     entity_type: &str,
@@ -224,6 +254,9 @@ pub(super) fn insert_sync_op(
             ts
         ],
     )?;
+    if kind == SyncOpKind::Delete {
+        record_sync_tombstone(conn, entity_type, entity_id, hlc)?;
+    }
     Ok(())
 }
 

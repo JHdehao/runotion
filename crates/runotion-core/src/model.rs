@@ -74,7 +74,6 @@ pub enum PageCover {
 /// 页面/数据库/行核心记录
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
-    #[serde(default)]
     pub id: Id,
     #[serde(default)]
     pub parent_id: Option<Id>,
@@ -326,9 +325,7 @@ impl BlockKind {
 /// 块实体（支持树形嵌套与分数排序）
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Block {
-    #[serde(default)]
     pub id: Id,
-    #[serde(default)]
     pub page_id: Id,
     #[serde(default)]
     pub parent_block_id: Option<Id>,
@@ -503,5 +500,12 @@ mod tests {
 
         let image: BlockKind = serde_json::from_str(r#"{"type":"image"}"#).unwrap();
         assert!(matches!(image, BlockKind::Image { width_pct: 0, .. }));
+
+        // 必填主键不得用 Id::default() 静默生成随机 UUID
+        assert!(serde_json::from_str::<Page>(r#"{"title":"missing id"}"#).is_err());
+        assert!(serde_json::from_str::<Block>(r#"{"id":"b1"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Block>(r#"{"page_id":"p1","kind":{"type":"paragraph"}}"#).is_err()
+        );
     }
 }

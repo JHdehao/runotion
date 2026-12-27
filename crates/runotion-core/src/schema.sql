@@ -149,6 +149,14 @@ CREATE TABLE IF NOT EXISTS deferred_sync_ops (
     created_at   INTEGER NOT NULL
 );
 
+-- 已删除实体的最高 HLC 墓碑，防止迟到/暂缓的旧 Upsert 复活已删除实体
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    entity_type TEXT NOT NULL,
+    entity_id   TEXT NOT NULL,
+    hlc         TEXT NOT NULL,
+    PRIMARY KEY (entity_type, entity_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_sync_ops_pending ON sync_ops(synced, seq);
 
 -- 本地偏好与 AI 模型配置

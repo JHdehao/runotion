@@ -70,9 +70,7 @@ impl FormulaVal {
 
 fn vals_eq(l: &FormulaVal, r: &FormulaVal) -> bool {
     match (l, r) {
-        (FormulaVal::Num(a), FormulaVal::Num(b)) => {
-            (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
-        }
+        (FormulaVal::Num(a), FormulaVal::Num(b)) => a == b || (a - b).abs() <= 1e-9,
         (FormulaVal::Bool(a), FormulaVal::Bool(b)) => a == b,
         (FormulaVal::Num(_), FormulaVal::Bool(_)) | (FormulaVal::Bool(_), FormulaVal::Num(_)) => {
             (l.as_num() - r.as_num()).abs() <= 1e-9
@@ -266,6 +264,49 @@ enum Expr {
     },
 }
 
+/// 解析结果附带 AST 深度，使二元运算链在构建阶段就受深度上限约束
+struct ParsedExpr {
+    expr: Expr,
+    depth: usize,
+}
+
+impl ParsedExpr {
+    fn leaf(expr: Expr) -> Self {
+        Self { expr, depth: 1 }
+    }
+
+    fn with_children(expr: Expr, max_child_depth: usize) -> CoreResult<Self> {
+        let depth = max_child_depth.saturating_add(1);
+        if depth > MAX_FORMULA_NESTING_DEPTH {
+            return Err(CoreError::InvalidInput("formula nesting too deep".into()));
+        }
+        Ok(Self { expr, depth })
+    }
+
+    fn binary(op: Token, left: Self, right: Self) -> CoreResult<Self> {
+        let child_depth = left.depth.max(right.depth);
+        Self::with_children(
+            Expr::Binary {
+                op,
+                left: Box::new(left.expr),
+                right: Box::new(right.expr),
+            },
+            child_depth,
+        )
+    }
+
+    fn unary(op: Token, inner: Self) -> CoreResult<Self> {
+        let child_depth = inner.depth;
+        Self::with_children(
+            Expr::Unary {
+                op,
+                expr: Box::new(inner.expr),
+            },
+            child_depth,
+        )
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -287,35 +328,27 @@ impl Parser {
         }
     }
 
-    fn parse_or(&mut self) -> CoreResult<Expr> {
+    fn parse_or(&mut self) -> CoreResult<ParsedExpr> {
         let mut left = self.parse_and()?;
         while matches!(self.peek(), Some(Token::OrOr)) {
             let op = self.next().unwrap_or(Token::OrOr);
             let right = self.parse_and()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            left = ParsedExpr::binary(op, left, right)?;
         }
         Ok(left)
     }
 
-    fn parse_and(&mut self) -> CoreResult<Expr> {
+    fn parse_and(&mut self) -> CoreResult<ParsedExpr> {
         let mut left = self.parse_cmp()?;
         while matches!(self.peek(), Some(Token::AndAnd)) {
             let op = self.next().unwrap_or(Token::AndAnd);
             let right = self.parse_cmp()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            left = ParsedExpr::binary(op, left, right)?;
         }
         Ok(left)
     }
 
-    fn parse_cmp(&mut self) -> CoreResult<Expr> {
+    fn parse_cmp(&mut self) -> CoreResult<ParsedExpr> {
         let mut left = self.parse_add()?;
         while matches!(
             self.peek(),
@@ -323,44 +356,32 @@ impl Parser {
         ) {
             let op = self.next().unwrap_or(Token::EqEq);
             let right = self.parse_add()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            left = ParsedExpr::binary(op, left, right)?;
         }
         Ok(left)
     }
 
-    fn parse_add(&mut self) -> CoreResult<Expr> {
+    fn parse_add(&mut self) -> CoreResult<ParsedExpr> {
         let mut left = self.parse_mul()?;
         while matches!(self.peek(), Some(Token::Plus | Token::Minus)) {
             let op = self.next().unwrap_or(Token::Plus);
             let right = self.parse_mul()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            left = ParsedExpr::binary(op, left, right)?;
         }
         Ok(left)
     }
 
-    fn parse_mul(&mut self) -> CoreResult<Expr> {
+    fn parse_mul(&mut self) -> CoreResult<ParsedExpr> {
         let mut left = self.parse_unary()?;
         while matches!(self.peek(), Some(Token::Star | Token::Slash | Token::Percent)) {
             let op = self.next().unwrap_or(Token::Star);
             let right = self.parse_unary()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+            left = ParsedExpr::binary(op, left, right)?;
         }
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> CoreResult<Expr> {
+    fn parse_unary(&mut self) -> CoreResult<ParsedExpr> {
         self.depth += 1;
         if self.depth > MAX_FORMULA_NESTING_DEPTH {
             self.depth -= 1;
@@ -371,25 +392,22 @@ impl Parser {
         result
     }
 
-    fn parse_unary_inner(&mut self) -> CoreResult<Expr> {
+    fn parse_unary_inner(&mut self) -> CoreResult<ParsedExpr> {
         if matches!(self.peek(), Some(Token::Minus | Token::Bang)) {
             let op = self.next().unwrap_or(Token::Minus);
             let expr = self.parse_unary()?;
-            return Ok(Expr::Unary {
-                op,
-                expr: Box::new(expr),
-            });
+            return ParsedExpr::unary(op, expr);
         }
         self.parse_primary()
     }
 
-    fn parse_primary(&mut self) -> CoreResult<Expr> {
+    fn parse_primary(&mut self) -> CoreResult<ParsedExpr> {
         let Some(tok) = self.next() else {
             return Err(CoreError::InvalidInput("unexpected end of formula".into()));
         };
         match tok {
-            Token::Num(n) => Ok(Expr::Lit(FormulaVal::Num(n))),
-            Token::Str(s) => Ok(Expr::Lit(FormulaVal::Str(s))),
+            Token::Num(n) => Ok(ParsedExpr::leaf(Expr::Lit(FormulaVal::Num(n)))),
+            Token::Str(s) => Ok(ParsedExpr::leaf(Expr::Lit(FormulaVal::Str(s)))),
             Token::Ident(name) => {
                 if matches!(self.peek(), Some(Token::LParen)) {
                     let _ = self.next();
@@ -407,17 +425,22 @@ impl Parser {
                     if !matches!(self.next(), Some(Token::RParen)) {
                         return Err(CoreError::InvalidInput("expected ')'".into()));
                     }
-                    Ok(Expr::Call { name, args })
+                    let max_arg_depth = args.iter().map(|a| a.depth).max().unwrap_or(0);
+                    let expr_args = args.into_iter().map(|a| a.expr).collect();
+                    ParsedExpr::with_children(Expr::Call { name, args: expr_args }, max_arg_depth)
                 } else if name.eq_ignore_ascii_case("true") {
-                    Ok(Expr::Lit(FormulaVal::Bool(true)))
+                    Ok(ParsedExpr::leaf(Expr::Lit(FormulaVal::Bool(true))))
                 } else if name.eq_ignore_ascii_case("false") {
-                    Ok(Expr::Lit(FormulaVal::Bool(false)))
+                    Ok(ParsedExpr::leaf(Expr::Lit(FormulaVal::Bool(false))))
                 } else {
                     // 裸标识符按列名处理
-                    Ok(Expr::Call {
-                        name: "prop".to_string(),
-                        args: vec![Expr::Lit(FormulaVal::Str(name))],
-                    })
+                    ParsedExpr::with_children(
+                        Expr::Call {
+                            name: "prop".to_string(),
+                            args: vec![Expr::Lit(FormulaVal::Str(name))],
+                        },
+                        1,
+                    )
                 }
             }
             Token::LParen => {
@@ -654,22 +677,25 @@ impl FormulaAst {
     }
 }
 
-fn collect_prop_refs(expr: &Expr, out: &mut Vec<String>) {
-    match expr {
-        Expr::Lit(_) => {}
-        Expr::Unary { expr, .. } => collect_prop_refs(expr, out),
-        Expr::Binary { left, right, .. } => {
-            collect_prop_refs(left, out);
-            collect_prop_refs(right, out);
-        }
-        Expr::Call { name, args } => {
-            if name.eq_ignore_ascii_case("prop")
-                && let Some(Expr::Lit(FormulaVal::Str(col))) = args.first()
-            {
-                out.push(col.clone());
+fn collect_prop_refs(root: &Expr, out: &mut Vec<String>) {
+    let mut stack = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            Expr::Lit(_) => {}
+            Expr::Unary { expr, .. } => stack.push(expr),
+            Expr::Binary { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
             }
-            for arg in args {
-                collect_prop_refs(arg, out);
+            Expr::Call { name, args } => {
+                if name.eq_ignore_ascii_case("prop")
+                    && let Some(Expr::Lit(FormulaVal::Str(col))) = args.first()
+                {
+                    out.push(col.clone());
+                }
+                for arg in args.iter().rev() {
+                    stack.push(arg);
+                }
             }
         }
     }
@@ -686,7 +712,7 @@ pub fn parse_formula(expr_src: &str) -> CoreResult<FormulaAst> {
         pos: 0,
         depth: 0,
     };
-    let expr = parser.parse_or()?;
+    let expr = parser.parse_or()?.expr;
     if parser.pos < parser.tokens.len() {
         return Err(CoreError::InvalidInput("trailing tokens in formula".into()));
     }
@@ -759,6 +785,22 @@ mod tests {
         assert_eq!(
             eval("\"abd\" <= \"abc\"").unwrap(),
             PropertyValue::Checkbox { value: false }
+        );
+    }
+
+    #[test]
+    fn large_number_equality_uses_absolute_epsilon() {
+        assert_eq!(
+            eval("1000000000 == 1000000001").unwrap(),
+            PropertyValue::Checkbox { value: false }
+        );
+        assert_eq!(
+            eval("1700000000000 == 1700000000001").unwrap(),
+            PropertyValue::Checkbox { value: false }
+        );
+        assert_eq!(
+            eval("1000000000 == 1000000000").unwrap(),
+            PropertyValue::Checkbox { value: true }
         );
     }
 

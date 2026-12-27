@@ -458,8 +458,18 @@ fn import_single_file(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("导入文档");
-    let raw = std::fs::read_to_string(file)
-        .map_err(|e| CoreError::InvalidInput(format!("read {}: {e}", file.display())))?;
+    let supported = matches!(ext.as_str(), "md" | "markdown" | "txt" | "csv");
+    if !supported {
+        report.skipped_entries += 1;
+        return Ok(());
+    }
+    let raw = match std::fs::read_to_string(file) {
+        Ok(raw) => raw,
+        Err(_) => {
+            report.skipped_entries += 1;
+            return Ok(());
+        }
+    };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
 
     match ext.as_str() {
@@ -611,6 +621,20 @@ mod tests {
         .unwrap();
         let bad_props = store.list_db_properties(&bad_date_db.id).unwrap();
         assert_eq!(bad_props[1].prop_type, PropertyType::Text);
+    }
+
+    #[test]
+    fn directory_import_skips_unsupported_and_non_utf8_files() {
+        let store = SqliteStore::open_in_memory("imp-skip").unwrap();
+        let root = std::env::temp_dir().join(format!("runotion-imp-skip-{}", Id::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("good.md"), "# ok\nbody").unwrap();
+        std::fs::write(root.join("image.png"), [0x89, 0x50, 0x4e, 0x47, 0xff]).unwrap();
+        std::fs::write(root.join("binary.md"), [0xff, 0xfe, 0xfd]).unwrap();
+        let report = import_path(&store, &root, None).unwrap();
+        assert_eq!(report.pages_created, 1);
+        assert_eq!(report.skipped_entries, 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
