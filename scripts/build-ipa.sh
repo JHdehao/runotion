@@ -16,18 +16,42 @@ OUT_DIR="${OUT_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}/ios-ipa}"
 SKIP_BUILD=0
 ICON_SRC="$ROOT/crates/runotion-app/assets/AppIcon-1024.png"
 
+require_value() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "ERROR: $1 requires a non-empty value" >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release) PROFILE="release"; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    --out) OUT_DIR="$2"; shift 2 ;;
-    --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
+    --out) require_value "$@"; OUT_DIR="$2"; shift 2 ;;
+    --bundle-id) require_value "$@"; BUNDLE_ID="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
+if [[ -z "$OUT_DIR" || "$OUT_DIR" == "/" ]]; then
+  echo "ERROR: --out/OUT_DIR must be a non-root directory" >&2
+  exit 2
+fi
+if [[ ! "$BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  echo "ERROR: invalid bundle id '$BUNDLE_ID' (expected [A-Za-z0-9.-]+)" >&2
+  exit 2
+fi
+
+xml_escape() {
+  python3 -c 'import sys, xml.sax.saxutils as x; sys.stdout.write(x.escape(sys.argv[1], {"\"": "&quot;", "\x27": "&apos;"}))' "$1"
+}
+DISPLAY_NAME_XML="$(xml_escape "$DISPLAY_NAME")"
+BUNDLE_ID_XML="$(xml_escape "$BUNDLE_ID")"
+APP_VERSION_XML="$(xml_escape "$APP_VERSION")"
+DEPLOYMENT_TARGET_XML="$(xml_escape "$DEPLOYMENT_TARGET")"
+
 SDKS="${SWIFT_SDKS:-$HOME/data/sdk/swift-sdks}"
-SDKROOT="$(ls -d "$SDKS"/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS[0-9]*.sdk 2>/dev/null | tail -n 1 || true)"
+SDKROOT="$(ls -d "$SDKS"/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS[0-9]*.sdk 2>/dev/null | sort -V | tail -n 1 || true)"
 if [[ -z "$SDKROOT" || ! -d "$SDKROOT" ]]; then
   echo "ERROR: 未找到本机 Darwin iPhoneOS SDK ($SDKS)" >&2
   exit 1
@@ -47,6 +71,30 @@ export CC_aarch64_apple_ios="clang"
 export AR_aarch64_apple_ios="llvm-ar"
 export CFLAGS_aarch64_apple_ios="--target=arm64-apple-ios${DEPLOYMENT_TARGET} -isysroot ${SDKROOT}"
 export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$LINKER_WRAPPER"
+
+# 图标依赖预检：Pillow 缺失或源图非正方形时跳过图标步骤并继续产出 IPA。
+ICON_READY=0
+if [[ -f "$ICON_SRC" ]]; then
+  if ! python3 -c 'from PIL import Image' >/dev/null 2>&1; then
+    echo "WARN: 未安装 Python Pillow (PIL)，跳过图标生成（继续打包 IPA）" >&2
+  else
+    ICON_SIZE="$(python3 - "$ICON_SRC" <<'PY'
+import sys
+try:
+    from PIL import Image
+    w, h = Image.open(sys.argv[1]).size
+    print("square" if w == h else f"{w}x{h}")
+except Exception as exc:
+    print(f"error:{exc}")
+PY
+)"
+    if [[ "$ICON_SIZE" == "square" ]]; then
+      ICON_READY=1
+    else
+      echo "WARN: 图标源文件不可用或非正方形 ($ICON_SIZE)，跳过图标生成（继续打包 IPA）" >&2
+    fi
+  fi
+fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   echo "==> [1/4] 交叉编译 runotion-app (aarch64-apple-ios, $PROFILE, SDK: $(basename "$SDKROOT"))"
@@ -77,11 +125,13 @@ chmod +x "$APP_DIR/$DISPLAY_NAME"
 printf 'APPL????' >"$APP_DIR/PkgInfo"
 
 ICON_PLIST_FRAGMENT=""
-if [[ -f "$ICON_SRC" ]]; then
-  python3 - "$ICON_SRC" "$APP_DIR" <<'PY'
+if [[ -f "$ICON_SRC" && "$ICON_READY" -eq 1 ]]; then
+  if python3 - "$ICON_SRC" "$APP_DIR" <<'PY'
 from PIL import Image
 import pathlib, sys
 src = Image.open(sys.argv[1]).convert("RGB")
+if src.width != src.height:
+    raise SystemExit("icon source must be square")
 dst = pathlib.Path(sys.argv[2])
 for name, sz in [
     ("AppIcon60x60@2x.png", 120),
@@ -91,7 +141,8 @@ for name, sz in [
 ]:
     src.resize((sz, sz), Image.Resampling.LANCZOS).save(dst / name, "PNG", optimize=True)
 PY
-  ICON_PLIST_FRAGMENT='  <key>CFBundleIcons</key>
+  then
+    ICON_PLIST_FRAGMENT='  <key>CFBundleIcons</key>
   <dict>
     <key>CFBundlePrimaryIcon</key>
     <dict>
@@ -113,6 +164,9 @@ PY
       </array>
     </dict>
   </dict>'
+  else
+    echo "WARN: 图标生成失败，跳过图标资源（继续打包 IPA）" >&2
+  fi
 fi
 
 cat >"$APP_DIR/Info.plist" <<PLIST
@@ -121,16 +175,16 @@ cat >"$APP_DIR/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-  <key>CFBundleDisplayName</key><string>${DISPLAY_NAME}</string>
-  <key>CFBundleExecutable</key><string>${DISPLAY_NAME}</string>
-  <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
+  <key>CFBundleDisplayName</key><string>${DISPLAY_NAME_XML}</string>
+  <key>CFBundleExecutable</key><string>${DISPLAY_NAME_XML}</string>
+  <key>CFBundleIdentifier</key><string>${BUNDLE_ID_XML}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>${DISPLAY_NAME}</string>
+  <key>CFBundleName</key><string>${DISPLAY_NAME_XML}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
+  <key>CFBundleShortVersionString</key><string>${APP_VERSION_XML}</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSRequiresIPhoneOS</key><true/>
-  <key>MinimumOSVersion</key><string>${DEPLOYMENT_TARGET}</string>
+  <key>MinimumOSVersion</key><string>${DEPLOYMENT_TARGET_XML}</string>
   <key>CADisableMinimumFrameDurationOnPhone</key><true/>
   <key>UIApplicationSupportsIndirectInputEvents</key><true/>
   <key>UIApplicationSceneManifest</key>
@@ -170,7 +224,6 @@ ${ICON_PLIST_FRAGMENT}
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key><true/>
-    <key>NSAllowsArbitraryLoads</key><true/>
   </dict>
 </dict>
 </plist>
@@ -184,7 +237,33 @@ cat >"$APP_DIR/PrivacyInfo.xcprivacy" <<'PRIVACY'
   <key>NSPrivacyTracking</key><false/>
   <key>NSPrivacyTrackingDomains</key><array/>
   <key>NSPrivacyCollectedDataTypes</key><array/>
-  <key>NSPrivacyAccessedAPITypes</key><array/>
+  <key>NSPrivacyAccessedAPITypes</key>
+  <array>
+    <dict>
+      <key>NSPrivacyAccessedAPIType</key>
+      <string>NSPrivacyAccessedAPICategoryFileTimestamp</string>
+      <key>NSPrivacyAccessedAPITypeReasons</key>
+      <array>
+        <string>C617.1</string>
+      </array>
+    </dict>
+    <dict>
+      <key>NSPrivacyAccessedAPIType</key>
+      <string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+      <key>NSPrivacyAccessedAPITypeReasons</key>
+      <array>
+        <string>CA92.1</string>
+      </array>
+    </dict>
+    <dict>
+      <key>NSPrivacyAccessedAPIType</key>
+      <string>NSPrivacyAccessedAPICategoryDiskSpace</string>
+      <key>NSPrivacyAccessedAPITypeReasons</key>
+      <array>
+        <string>E174.1</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PRIVACY
@@ -196,6 +275,7 @@ fi
 
 echo "==> [4/4] 打包 .ipa"
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 IPA_PATH="$OUT_DIR/${DISPLAY_NAME}-${PROFILE}.ipa"
 rm -f "$IPA_PATH"
 (cd "$STAGE_DIR" && zip -qr "$IPA_PATH" Payload)

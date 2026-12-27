@@ -8,20 +8,38 @@ cd "$ROOT"
 PKG=""
 WHITELIST=""
 CHECK_IOS=0
-BASE_REF="HEAD"
+BASE_REF=""
+
+require_value() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "ERROR: $1 requires a non-empty value" >&2
+    exit 2
+  fi
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --pkg) PKG="$2"; shift 2 ;;
-    --whitelist) WHITELIST="$2"; shift 2 ;;
+    --pkg) require_value "$@"; PKG="$2"; shift 2 ;;
+    --whitelist) require_value "$@"; WHITELIST="$2"; shift 2 ;;
     --ios) CHECK_IOS=1; shift ;;
-    --base) BASE_REF="$2"; shift 2 ;;
+    --base) require_value "$@"; BASE_REF="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
+if [[ -z "$BASE_REF" ]]; then
+  for candidate in origin/main origin/master main master; do
+    if git rev-parse --verify --quiet "${candidate}^{commit}" >/dev/null; then
+      BASE_REF="$candidate"
+      break
+    fi
+  done
+  BASE_REF="${BASE_REF:-HEAD}"
+fi
+BASE_COMMIT="$(git merge-base "$BASE_REF" HEAD)"
+
 echo "==> [Gate 1/4] 检查文件修改范围与卫生"
-CHANGED="$( { git diff --name-only "$BASE_REF"; git ls-files --others --exclude-standard; } | sort -u | sed '/^$/d' )"
+CHANGED="$( { git diff --name-only "$BASE_COMMIT"; git ls-files --others --exclude-standard; } | sort -u | sed '/^$/d' )"
 
 if [[ -n "$WHITELIST" ]]; then
   IFS=',' read -r -a ALLOWED <<< "$WHITELIST"
@@ -46,15 +64,17 @@ if [[ -n "$WHITELIST" ]]; then
   fi
 fi
 
-echo "==> [Gate 2/4] 静态红线扫描（非测试区禁 unwrap/todo/硬编码色值）"
+echo "==> [Gate 2/4] 静态红线扫描（runotion-app 非 theme.rs 禁硬编码色值；unwrap/todo/panic 等红线由 Gate 3 clippy deny lints 执行，含测试豁免）"
 BAD_HITS=0
+COLOR_PATTERN='((^|[^:])\b(hex|rgb|rgba)[[:space:]]*\(|["'"'"']#[0-9A-Fa-f]{3,8}["'"'"']|\b0[xX][0-9A-Fa-f]{6,8}\b)'
 while IFS= read -r file; do
   [[ -z "$file" || ! -f "$file" || "$file" != *.rs ]] && continue
-  # 检查 runotion-app 非 theme.rs 禁止硬编码 hex()/rgb()/rgba()
+  # 检查 runotion-app 非 theme.rs 禁止硬编码 hex()/rgb()/rgba()、"#rrggbb" 与 0xRRGGBB
   if [[ "$file" == crates/runotion-app/src/* && "$file" != "crates/runotion-app/src/theme.rs" ]]; then
-    if grep -nE '\b(hex|rgb|rgba)\s*\(' "$file" >/dev/null 2>&1; then
+    matches="$(grep -nE "$COLOR_PATTERN" "$file" || true)"
+    if [[ -n "$matches" ]]; then
       echo "FAIL: $file 出现硬编码色值，请使用 NotionTheme Token:" >&2
-      grep -nE '\b(hex|rgb|rgba)\s*\(' "$file" >&2
+      printf '%s\n' "$matches" >&2
       BAD_HITS=1
     fi
   fi

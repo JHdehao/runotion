@@ -11,14 +11,21 @@ cargo build --release -p runotion-app --bin runotion-app -p runotion-sync --bin 
 TARGET_DIR="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 BIN_DIR="$HOME/.local/bin"
 APP_DIR="$HOME/.local/share/applications"
-ICON_PNG_DIR="$HOME/.local/share/icons/hicolor/512x512/apps"
+ICON_PNG_DIR="$HOME/.local/share/icons/hicolor/1024x1024/apps"
 ICON_SVG_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_PNG_DIR" "$ICON_SVG_DIR"
 
 echo "==> [2/3] 安装二进制到 $BIN_DIR"
-cp "$TARGET_DIR/release/runotion-app" "$BIN_DIR/runotion"
-cp "$TARGET_DIR/release/runotion-syncd" "$BIN_DIR/runotion-syncd"
-chmod +x "$BIN_DIR/runotion" "$BIN_DIR/runotion-syncd"
+# 先写临时文件再 rename 原子替换，避免覆盖正在运行的可执行文件时 ETXTBSY/截断损坏
+install_atomic() {
+  local src="$1" dst="$2"
+  local tmp="$dst.tmp.$$"
+  cp "$src" "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$dst"
+}
+install_atomic "$TARGET_DIR/release/runotion-app" "$BIN_DIR/runotion"
+install_atomic "$TARGET_DIR/release/runotion-syncd" "$BIN_DIR/runotion-syncd"
 
 echo "==> [3/3] 写入应用图标与 .desktop 启动器"
 if [[ -f "$ROOT/crates/runotion-app/assets/AppIcon-1024.png" ]]; then
@@ -32,14 +39,17 @@ cat >"$ICON_SVG_DIR/runotion.svg" <<'SVG'
 </svg>
 SVG
 
+EXEC_PATH="${BIN_DIR}/runotion"
+EXEC_ESCAPED="${EXEC_PATH//\\/\\\\}"
+EXEC_ESCAPED="${EXEC_ESCAPED//\"/\\\"}"
 cat >"$APP_DIR/runotion.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Runotion
 GenericName=Local-First AI Workspace
 Comment=Local-first, AI-native, Notion-style workspace built in pure Rust
-Exec=${BIN_DIR}/runotion
-Icon=${ICON_PNG_DIR}/runotion.png
+Exec="${EXEC_ESCAPED}"
+Icon=runotion
 Terminal=false
 Categories=Office;Utility;
 StartupWMClass=Runotion

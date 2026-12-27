@@ -2,11 +2,18 @@
 # 本机 Linux 使用 Darwin iPhoneOS SDK 交叉检查 aarch64-apple-ios（零 macOS 依赖）
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
 SDKS="${SWIFT_SDKS:-$HOME/data/sdk/swift-sdks}"
-SDKROOT="$(ls -d "$SDKS"/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS[0-9]*.sdk 2>/dev/null | tail -n 1 || true)"
+SDKROOT="$(ls -d "$SDKS"/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS[0-9]*.sdk 2>/dev/null | sort -V | tail -n 1 || true)"
 
 if [[ -z "$SDKROOT" || ! -d "$SDKROOT" ]]; then
   echo "ERROR: 未找到本机 Darwin iPhoneOS SDK ($SDKS)" >&2
+  exit 1
+fi
+if [[ "$SDKROOT" == *[[:space:]]* ]]; then
+  echo "ERROR: SDK 路径包含空白字符，无法安全传递给 CFLAGS: $SDKROOT" >&2
   exit 1
 fi
 

@@ -12,10 +12,13 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:label="Runotion"
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
-        android:usesCleartextTraffic="true"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:hasCode="true">
         <uses-library
             android:name="androidx.window.extensions"
@@ -35,12 +38,12 @@
         </activity>
         <provider
             android:name="dev.rune.RuneClipboardProvider"
-            android:authorities="dev.runotion.app.rune.clipboard"
+            android:authorities="${applicationId}.rune.clipboard"
             android:exported="false"
             android:grantUriPermissions="true" />
         <provider
             android:name="dev.rune.RuneShareProvider"
-            android:authorities="dev.runotion.app.rune.share"
+            android:authorities="${applicationId}.rune.share"
             android:exported="false"
             android:grantUriPermissions="true" />
     </application>
