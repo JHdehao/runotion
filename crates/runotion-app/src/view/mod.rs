@@ -583,6 +583,20 @@ fn render_workspace_tab(s: &AppState, tab: &WorkspaceTab, t: &NotionTheme) -> El
     tab_el
 }
 
+/// 移动端底部悬浮导航岛距屏幕底边的外边距（iPhone 轻压入 safe_bottom，留给 Home Indicator ~20pt）
+pub(crate) fn mobile_dock_bottom_margin(safe_bottom: f32) -> f32 {
+    if safe_bottom > 12.0 {
+        (safe_bottom - 14.0).max(16.0)
+    } else {
+        safe_bottom + 10.0
+    }
+}
+
+/// 移动端底部悬浮导航岛高出 `safe_bottom` 的占用高度（供固定底栏如 AI 输入框精确避让）
+pub(crate) fn mobile_dock_clearance_above_safe(safe_bottom: f32) -> f32 {
+    (mobile_dock_bottom_margin(safe_bottom) + 56.0 - safe_bottom).max(0.0)
+}
+
 /// 移动端（iOS / Android）原生外壳：安全区避让 + 软键盘弹起自动隐藏 + 现代 iOS 悬浮玻璃胶囊导航岛 + 独立悬浮新建圆钮
 fn mobile_shell(
     s: &AppState,
@@ -669,7 +683,7 @@ fn mobile_shell(
         })
         .child(ic(&icons::SQUARE_PEN, 20.0, t.ai_on_accent));
 
-    let dock_y = (m.height - m.safe_bottom - 66.0).max(0.0);
+    let dock_y = (m.height - mobile_dock_bottom_margin(m.safe_bottom) - 56.0).max(0.0);
     let tab_bar = row()
         .key("mobile-tab-bar")
         .w_full()
