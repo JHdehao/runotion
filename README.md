@@ -155,6 +155,10 @@ bash scripts/gate.sh
 - [x] Single-page & full workspace Markdown export (with assets & database CSVs) and 12 local MCP tools
 - [ ] Native iOS document picker & App Store release
 
+## Contributing & Governance
+
+Issues, PRs, and discussions are welcome — please check [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md), or join [GitHub Discussions](https://github.com/JHdehao/runotion/discussions).
+
 ## Disclaimer
 
 Runotion is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Notion Labs, Inc. "Notion" is a registered trademark of Notion Labs, Inc.

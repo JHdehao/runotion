@@ -146,6 +146,10 @@ Runotion 运行时默认在 `127.0.0.1:8789` 暴露 MCP 服务（可通过 `RUNO
 bash scripts/gate.sh
 ```
 
+## 参与贡献与社区治理
+
+欢迎提交 Issue、PR 或参与社区讨论：请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)、[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)、[SECURITY.md](SECURITY.md) 与 [CHANGELOG.md](CHANGELOG.md)，也可前往 [GitHub Discussions](https://github.com/JHdehao/runotion/discussions) 交流。
+
 ## 免责声明
 
 Runotion 是一个独立的开源项目，与 Notion Labs, Inc. 没有任何隶属、背书或赞助关系。“Notion” 为 Notion Labs, Inc. 的注册商标。
